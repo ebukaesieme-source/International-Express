@@ -30,7 +30,8 @@ import {
   isAccountDeleted,
   unmarkAccountDeleted,
   addAuditLog,
-  recordCustomerDeviceLogin
+  recordCustomerDeviceLogin,
+  migrateCustomerUidReferences
 } from '../services/cargoService';
 
 interface RegisterData {
@@ -312,6 +313,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           await enforceUsaAccessForProfile(profile, cleanEmail);
           await createOrUpdateUserProfile(profile);
           if (existingByEmail.uid !== user.uid) {
+            await migrateCustomerUidReferences(existingByEmail.uid, user.uid, cleanEmail);
             await deleteUserDocOnly(existingByEmail.uid);
           }
         } else {

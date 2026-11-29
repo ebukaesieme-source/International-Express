@@ -35,12 +35,12 @@ import {
   PaymentRecord,
   SystemSettings
 } from '../types';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { db } from '../lib/firebase';
 import {
   getCustomerShipments,
   subscribeToCustomerShipments,
   getOrCreateConversation,
+  subscribeToCustomerConversations,
+  subscribeToUserProfile,
   getShipmentPayments,
   getSystemSettings,
   subscribeToSystemSettings,
@@ -62,6 +62,10 @@ export const CustomerDashboard: React.FC = () => {
   >('shipments');
   const [shipments, setShipments] = useState<Shipment[]>([]);
   const [conversation, setConversation] = useState<Conversation | null>(null);
+  const [linkedConversationIds, setLinkedConversationIds] = useState<string[]>([]);
+  const [liveAssignedSubAdminId, setLiveAssignedSubAdminId] = useState<string>(
+    userProfile?.assignedSubAdminId || ''
+  );
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [selectedTrackingCode, setSelectedTrackingCode] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -72,26 +76,57 @@ export const CustomerDashboard: React.FC = () => {
   const [payProcessing, setPayProcessing] = useState(false);
   const [paySuccess, setPaySuccess] = useState(false);
 
+  const activeTabRef = React.useRef(activeTab);
+  activeTabRef.current = activeTab;
+
+  useEffect(() => {
+    setLiveAssignedSubAdminId(userProfile?.assignedSubAdminId || '');
+  }, [userProfile?.assignedSubAdminId]);
+
   useEffect(() => {
     loadCustomerData();
+
+    // Subscribe in real-time to customer profile so Super Admin Sub-Admin assignment updates live
+    const unsubProfile = subscribeToUserProfile(customerId, (liveProf) => {
+      if (liveProf) {
+        setLiveAssignedSubAdminId(liveProf.assignedSubAdminId || '');
+      }
+    });
 
     // Subscribe in real-time to shipments for immediate synchronization
     const unsubShipments = subscribeToCustomerShipments(customerId, (updatedList) => {
       setShipments(updatedList);
     });
 
-    // Real-time conversation subscription for unread message numbers (1 to 10 etc.)
-    const convId = `conv_${customerId}`;
-    const unsubConv = onSnapshot(
-      doc(db, 'conversations', convId),
-      (snap) => {
-        if (snap.exists()) {
-          const c = snap.data() as Conversation;
-          setConversation(c);
-          setUnreadMessagesCount(c.unreadCustomerCount || 0);
+    // Real-time conversation subscription matching BOTH customerId and customerEmail
+    // so approved Sub-Admin messages ALWAYS reach the customer even across legacy/migrated UIDs
+    const primaryConvId = `conv_${customerId}`;
+    const unsubConvs = subscribeToCustomerConversations(
+      customerId,
+      userProfile?.email,
+      (matchedConvs) => {
+        if (matchedConvs.length > 0) {
+          const allIds = Array.from(new Set([primaryConvId, ...matchedConvs.map(c => c.id)]));
+          setLinkedConversationIds(allIds);
+
+          // Prefer the most recently active conversation, falling back to primaryConvId
+          const chosenConv =
+            matchedConvs.find(c => c.id === primaryConvId && c.lastMessage) ||
+            matchedConvs[0];
+          setConversation(chosenConv);
+
+          if (activeTabRef.current === 'chat') {
+            allIds.forEach((cid) => markConversationRead(cid, 'customer').catch(() => {}));
+            setUnreadMessagesCount(0);
+          } else {
+            const totalUnread = matchedConvs.reduce(
+              (sum, c) => sum + (c.unreadCustomerCount || 0),
+              0
+            );
+            setUnreadMessagesCount(totalUnread);
+          }
         }
-      },
-      (err) => console.warn('Conversation snapshot error:', err)
+      }
     );
 
     // Subscribe in real-time to system settings (announcements, moderation state) across all devices
@@ -100,19 +135,25 @@ export const CustomerDashboard: React.FC = () => {
     });
 
     return () => {
+      unsubProfile();
       unsubShipments();
-      unsubConv();
+      unsubConvs();
       unsubSettings();
     };
-  }, [customerId, userProfile?.assignedSubAdminId]);
+  }, [customerId, userProfile?.email, liveAssignedSubAdminId]);
 
-  // When opening chat tab, clear unread message count
+  // When opening chat tab, clear unread message count across all linked conversations
   useEffect(() => {
-    if (activeTab === 'chat' && conversation?.id) {
-      markConversationRead(conversation.id, 'customer').catch(() => {});
+    if (activeTab === 'chat') {
+      const idsToMark = Array.from(
+        new Set([conversation?.id, ...linkedConversationIds].filter(Boolean) as string[])
+      );
+      idsToMark.forEach((cid) => {
+        markConversationRead(cid, 'customer').catch(() => {});
+      });
       setUnreadMessagesCount(0);
     }
-  }, [activeTab, conversation?.id]);
+  }, [activeTab, conversation?.id, linkedConversationIds]);
 
 
   const loadCustomerData = async () => {
@@ -135,7 +176,7 @@ export const CustomerDashboard: React.FC = () => {
           userProfile.assignedSubAdminId,
           userProfile.assignedSubAdminName || 'Company Support'
         );
-        setConversation(conv);
+        setConversation((prev) => prev || conv);
       }
     } catch (err) {
       console.error(err);
@@ -265,7 +306,7 @@ export const CustomerDashboard: React.FC = () => {
       )}
 
       {/* Unassigned Welcome Info Banner for New Customers */}
-      {(!userProfile?.assignedSubAdminId || userProfile.assignedSubAdminId === '' || userProfile.assignedSubAdminId === 'unassigned') && (
+      {(!liveAssignedSubAdminId || liveAssignedSubAdminId === '' || liveAssignedSubAdminId === 'unassigned') && (
         <div className="bg-amber-500/10 border-b border-amber-300 text-amber-900 px-6 py-3 text-xs text-center font-medium flex items-center justify-center space-x-2">
           <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
           <span>
@@ -691,6 +732,7 @@ export const CustomerDashboard: React.FC = () => {
               <ChatComponent
                 conversation={conversation}
                 currentUserProfile={userProfile}
+                linkedConversationIds={linkedConversationIds}
                 onReturn={() => setActiveTab('shipments')}
                 onClose={() => setActiveTab('shipments')}
               />

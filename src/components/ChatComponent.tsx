@@ -29,7 +29,8 @@ import {
   downloadAttachmentFile
 } from '../utils/mediaCompression';
 import {
-  subscribeToMessages,
+  subscribeToMessagesForConversations,
+  subscribeToCustomerConversations,
   sendMessage,
   editMessage,
   silentEditSubAdminMessage,
@@ -47,6 +48,7 @@ import {
 interface ChatComponentProps {
   conversation: Conversation;
   currentUserProfile: UserProfile;
+  linkedConversationIds?: string[];
   onClose?: () => void;
   onReturn?: () => void;
 }
@@ -54,6 +56,7 @@ interface ChatComponentProps {
 export const ChatComponent: React.FC<ChatComponentProps> = ({
   conversation,
   currentUserProfile,
+  linkedConversationIds,
   onClose,
   onReturn
 }) => {
@@ -78,15 +81,11 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
   const [deletingMessage, setDeletingMessage] = useState<ChatMessage | null>(null);
   const [isDeletingMessage, setIsDeletingMessage] = useState(false);
 
-  // Silent Edit states for Sub-Admin (controlled by Super Admin)
-  const [globalSubAdminCanEdit, setGlobalSubAdminCanEdit] = useState(false);
-  const [liveSubAdminCanEdit, setLiveSubAdminCanEdit] = useState<boolean | undefined>(
-    currentUserProfile.canEditOwnMessages
-  );
+  // Edit & Delete action states for Sub-Admin own messages
   const [subAdminEditingMessage, setSubAdminEditingMessage] = useState<ChatMessage | null>(null);
   const [subAdminEditText, setSubAdminEditText] = useState('');
   const [savingSubAdminEdit, setSavingSubAdminEdit] = useState(false);
-  const [revealedSubAdminDeleteMsgId, setRevealedSubAdminDeleteMsgId] = useState<string | null>(null);
+  const [revealedSubAdminActionsMsgId, setRevealedSubAdminActionsMsgId] = useState<string | null>(null);
 
   // Lightbox for media viewing
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; name: string } | null>(null);
@@ -96,8 +95,57 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
   const docInputRef = useRef<HTMLInputElement>(null);
   const customerMessagesAutoOnRef = useRef<boolean>(true);
 
+  const [resolvedConvIds, setResolvedConvIds] = useState<string[]>(() =>
+    Array.from(new Set([conversation.id, ...(linkedConversationIds || [])].filter(Boolean)))
+  );
+
+  // Resolve all conversation IDs belonging to this customer (UID + email) so Customer, Sub-Admin & Super Admin stay 100% synced
   useEffect(() => {
-    // Subscribe in real-time to system settings so moderation & Sub-Admin edit permissions sync instantly
+    const baseIds = [conversation.id, ...(linkedConversationIds || [])].filter(Boolean);
+    const targetCustId = conversation.customerId || (conversation.id ? conversation.id.replace('conv_', '') : '');
+    const targetEmail =
+      conversation.customerEmail ||
+      (currentUserProfile.role === 'customer' ? currentUserProfile.email : '');
+
+    setResolvedConvIds((prev) => {
+      const next = Array.from(new Set([...baseIds]));
+      if (prev.length === next.length && prev.every((id, i) => id === next[i])) {
+        return prev;
+      }
+      return next;
+    });
+
+    const unsubLinked = subscribeToCustomerConversations(
+      targetCustId,
+      targetEmail,
+      (matchedConvs) => {
+        const next = Array.from(
+          new Set([...baseIds, ...matchedConvs.map((c) => c.id)].filter(Boolean))
+        ).sort();
+        setResolvedConvIds((prev) => {
+          const prevSorted = [...prev].sort();
+          if (prevSorted.length === next.length && prevSorted.every((id, i) => id === next[i])) {
+            return prev;
+          }
+          return next;
+        });
+      }
+    );
+
+    return () => unsubLinked();
+  }, [
+    conversation.id,
+    conversation.customerId,
+    conversation.customerEmail,
+    currentUserProfile.role,
+    currentUserProfile.email,
+    (linkedConversationIds || []).join('|')
+  ]);
+
+  const resolvedConvIdsKey = resolvedConvIds.join('|');
+
+  useEffect(() => {
+    // Subscribe in real-time to system settings so moderation syncs instantly
     const unsubSettings = subscribeToSystemSettings((settings) => {
       if (settings) {
         const autoOn =
@@ -106,22 +154,14 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
             : !settings.messageModeration;
         customerMessagesAutoOnRef.current = autoOn;
         setCustomerMessagesAutoOn(autoOn);
-        setGlobalSubAdminCanEdit(Boolean(settings.subAdminCanEditOwnMessages));
       }
     });
 
-    // Subscribe in real-time to Sub-Admin's own profile so individual edit permission toggles apply immediately
-    let unsubOwnProfile: (() => void) | null = null;
-    if (currentUserProfile.role === 'sub_admin' && currentUserProfile.uid) {
-      unsubOwnProfile = subscribeToUserProfile(currentUserProfile.uid, (profile) => {
-        if (profile) {
-          setLiveSubAdminCanEdit(profile.canEditOwnMessages);
-        }
-      });
-    }
-
-    // Mark conversation read for this role
-    markConversationRead(conversation.id, currentUserProfile.role).catch(() => {});
+    // Mark all linked conversations read for this role
+    const idsToSubscribe = Array.from(new Set([conversation.id, ...resolvedConvIds].filter(Boolean)));
+    idsToSubscribe.forEach((cid) => {
+      markConversationRead(cid, currentUserProfile.role).catch(() => {});
+    });
 
     // Subscribe to customer presence updates (with proper cleanup for fallback listener)
     const targetCustId = conversation.customerId || (conversation.id ? conversation.id.replace('conv_', '') : '');
@@ -136,8 +176,8 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
       }
     });
 
-    const unsubscribe = subscribeToMessages(
-      conversation.id,
+    const unsubscribe = subscribeToMessagesForConversations(
+      idsToSubscribe,
       currentUserProfile.role,
       (newMsgs) => {
         setMessages(newMsgs);
@@ -147,16 +187,20 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
 
     return () => {
       unsubSettings();
-      if (unsubOwnProfile) {
-        unsubOwnProfile();
-      }
       unsubscribe();
       unsubPresence();
       if (unsubFallbackPresence) {
         unsubFallbackPresence();
       }
     };
-  }, [conversation.id, conversation.customerId, conversation.customerName, currentUserProfile.role, currentUserProfile.uid]);
+  }, [
+    conversation.id,
+    conversation.customerId,
+    conversation.customerName,
+    currentUserProfile.role,
+    currentUserProfile.uid,
+    resolvedConvIdsKey
+  ]);
 
 
   const scrollToBottom = () => {
@@ -344,7 +388,10 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                 editedBy: undefined,
                 silentOriginalText: archive.silentOriginalText,
                 silentEditHistory: archive.silentEditHistory,
-                lastSilentEditedAt: archive.lastSilentEditedAt
+                lastSilentEditedAt: archive.lastSilentEditedAt,
+                ...(currentUserProfile.role === 'sub_admin'
+                  ? { moderationStatus: 'pending_moderation' as const }
+                  : {})
               }
             : m
         )
@@ -458,7 +505,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
         msg.id
       ).catch(() => {});
       setDeletingMessage(null);
-      setRevealedSubAdminDeleteMsgId(null);
+      setRevealedSubAdminActionsMsgId(null);
     } catch (err) {
       console.error('Failed to delete message:', err);
       setChatError('Failed to delete message. Please try again.');
@@ -471,10 +518,6 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
   const isSuperAdmin = currentUserProfile.role === 'super_admin';
   const isSubAdmin = currentUserProfile.role === 'sub_admin';
   const isCustomer = currentUserProfile.role === 'customer';
-
-  const canSubAdminEditOwnMessages =
-    isSubAdmin &&
-    (liveSubAdminCanEdit !== undefined ? liveSubAdminCanEdit === true : globalSubAdminCanEdit);
 
   // Customer presence helper (calculates Active Online or how many hours offline)
   const getCustomerPresenceInfo = () => {
@@ -832,25 +875,6 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                     </div>
                   )}
 
-                  {/* Sub-Admin Silent Edit Action (only visible when enabled by Super Admin) */}
-                  {canSubAdminEditOwnMessages && isSubAdminMsg && (
-                    <div className="flex items-center justify-end gap-1.5 mb-1.5 pb-1 border-b border-white/20 text-[10px]">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSubAdminEditingMessage(msg);
-                          setSubAdminEditText(msg.originalText || msg.text || '');
-                        }}
-                        className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-white border border-white/30 font-bold inline-flex items-center space-x-1 transition-colors cursor-pointer"
-                        title="Edit your written message"
-                      >
-                        <Edit2 className="w-3 h-3 text-white" />
-                        <span>Edit Message</span>
-                      </button>
-                    </div>
-                  )}
-
-
                   {/* Attachment Previews (Images, Receipts, Videos, Documents) */}
                   {msg.attachmentUrl && (() => {
                     const renderAsImage = isImageAttachment(
@@ -1194,19 +1218,34 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                       isMe ? 'text-blue-100' : 'text-gray-400'
                     }`}
                   >
-                    {isSubAdmin && isSubAdminMsg && revealedSubAdminDeleteMsgId === msg.id && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRevealedSubAdminDeleteMsgId(null);
-                          handleDelete(msg);
-                        }}
-                        className="px-2 py-0.5 rounded bg-red-500 hover:bg-red-600 text-white border border-red-300/40 font-bold inline-flex items-center space-x-1 transition-colors cursor-pointer shadow-2xs mr-1"
-                        title="Delete this message"
-                      >
-                        <Trash2 className="w-3 h-3 text-white" />
-                        <span>Delete</span>
-                      </button>
+                    {isSubAdmin && isSubAdminMsg && revealedSubAdminActionsMsgId === msg.id && (
+                      <div className="inline-flex items-center space-x-1 mr-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRevealedSubAdminActionsMsgId(null);
+                            setSubAdminEditingMessage(msg);
+                            setSubAdminEditText(msg.originalText || msg.text || '');
+                          }}
+                          className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-white border border-white/35 font-bold inline-flex items-center space-x-1 transition-colors cursor-pointer shadow-2xs"
+                          title="Edit this message"
+                        >
+                          <Edit2 className="w-3 h-3 text-white" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRevealedSubAdminActionsMsgId(null);
+                            handleDelete(msg);
+                          }}
+                          className="px-2 py-0.5 rounded bg-red-500 hover:bg-red-600 text-white border border-red-300/40 font-bold inline-flex items-center space-x-1 transition-colors cursor-pointer shadow-2xs"
+                          title="Delete this message"
+                        >
+                          <Trash2 className="w-3 h-3 text-white" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
                     )}
 
                     <span>
@@ -1221,7 +1260,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                         <button
                           type="button"
                           onClick={() =>
-                            setRevealedSubAdminDeleteMsgId((prev) =>
+                            setRevealedSubAdminActionsMsgId((prev) =>
                               prev === msg.id ? null : msg.id
                             )
                           }

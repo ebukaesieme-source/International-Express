@@ -220,6 +220,7 @@ export interface ChatMessage {
   attachmentType?: 'image' | 'video' | 'document';
   attachmentName?: string;
   moderationStatus: 'approved' | 'pending_moderation' | 'rejected';
+  approvedAt?: string;
   rejectionReason?: string;
   isEdited?: boolean;
   editedAt?: string;

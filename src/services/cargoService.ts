@@ -1332,10 +1332,29 @@ export async function getAllConversations(): Promise<Conversation[]> {
   const path = 'conversations';
   try {
     const snap = await getDocs(collection(db, 'conversations'));
-    return snap.docs.map(d => d.data() as Conversation);
+    return snap.docs.map(d => ({ ...d.data(), id: d.id } as Conversation));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export function subscribeToAllConversations(callback: (convs: Conversation[]) => void) {
+  return onSnapshot(
+    collection(db, 'conversations'),
+    (snapshot) => {
+      const list = snapshot.docs
+        .map(d => ({ ...d.data(), id: d.id } as Conversation))
+        .sort((a, b) => {
+          const tA = new Date(a.lastMessageTime || a.updatedAt || a.createdAt || 0).getTime() || 0;
+          const tB = new Date(b.lastMessageTime || b.updatedAt || b.createdAt || 0).getTime() || 0;
+          return tB - tA;
+        });
+      callback(list);
+    },
+    (error) => {
+      console.warn('Real-time all conversations listener error:', error?.message || error);
+    }
+  );
 }
 
 export async function getSubAdminConversations(subAdminId: string): Promise<Conversation[]> {
@@ -1343,10 +1362,105 @@ export async function getSubAdminConversations(subAdminId: string): Promise<Conv
   try {
     const q = query(collection(db, 'conversations'), where('subAdminId', '==', subAdminId));
     const snap = await getDocs(q);
-    return snap.docs.map(d => d.data() as Conversation);
+    return snap.docs.map(d => ({ ...d.data(), id: d.id } as Conversation));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export async function migrateCustomerUidReferences(
+  oldUid: string,
+  newUid: string,
+  customerEmail?: string
+): Promise<void> {
+  if (!oldUid || !newUid || oldUid === newUid) return;
+  try {
+    const now = new Date().toISOString();
+    const oldConvId = `conv_${oldUid}`;
+    const newConvId = `conv_${newUid}`;
+
+    // 1. Update conversations pointing to oldUid
+    const convSnap = await getDocs(
+      query(collection(db, 'conversations'), where('customerId', '==', oldUid))
+    );
+    for (const cDoc of convSnap.docs) {
+      await updateDoc(doc(db, 'conversations', cDoc.id), {
+        customerId: newUid,
+        ...(customerEmail ? { customerEmail } : {}),
+        updatedAt: now
+      }).catch(() => {});
+    }
+
+    // 2. If oldConvId exists and newConvId does not, keep oldConvId linked via customerId: newUid
+    const oldConvSnap = await getDoc(doc(db, 'conversations', oldConvId));
+    if (oldConvSnap.exists()) {
+      await updateDoc(doc(db, 'conversations', oldConvId), {
+        customerId: newUid,
+        ...(customerEmail ? { customerEmail } : {}),
+        updatedAt: now
+      }).catch(() => {});
+    }
+
+    // 3. Migrate shipments so customer doesn't lose consignments on UID change
+    const shipSnap = await getDocs(
+      query(collection(db, 'shipments'), where('customerId', '==', oldUid))
+    );
+    for (const sDoc of shipSnap.docs) {
+      await updateDoc(doc(db, 'shipments', sDoc.id), {
+        customerId: newUid,
+        updatedAt: now
+      }).catch(() => {});
+    }
+
+    // 4. If newConvId already exists separately from oldConvId, move messages from oldConvId -> newConvId
+    const newConvSnap = await getDoc(doc(db, 'conversations', newConvId));
+    if (oldConvSnap.exists() && newConvSnap.exists()) {
+      const msgSnap = await getDocs(
+        query(collection(db, 'messages'), where('conversationId', '==', oldConvId))
+      );
+      for (const mDoc of msgSnap.docs) {
+        await updateDoc(doc(db, 'messages', mDoc.id), {
+          conversationId: newConvId
+        }).catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn('Customer UID reference migration notice:', err);
+  }
+}
+
+export function subscribeToCustomerConversations(
+  customerId: string,
+  customerEmail: string | undefined,
+  callback: (conversations: Conversation[]) => void
+) {
+  const cleanEmail = (customerEmail || '').toLowerCase().trim();
+  const primaryConvId = `conv_${customerId}`;
+
+  return onSnapshot(
+    collection(db, 'conversations'),
+    (snapshot) => {
+      const matched = snapshot.docs
+        .map(d => ({ ...d.data(), id: d.id } as Conversation))
+        .filter(c => {
+          if (c.id === primaryConvId || c.customerId === customerId) return true;
+          if (cleanEmail && (c.customerEmail || '').toLowerCase().trim() === cleanEmail) {
+            return true;
+          }
+          return false;
+        })
+        .sort((a, b) => {
+          const tA = new Date(a.lastMessageTime || a.updatedAt || a.createdAt || 0).getTime() || 0;
+          const tB = new Date(b.lastMessageTime || b.updatedAt || b.createdAt || 0).getTime() || 0;
+          return tB - tA;
+        });
+
+      callback(matched);
+    },
+    (error) => {
+      console.warn('Real-time customer conversations subscription notice:', error?.message || error);
+    }
+  );
 }
 
 export function isMessageVisibleToSubAdmin(m: Pick<ChatMessage, 'senderRole' | 'isDeleted' | 'hiddenFromSubAdmin' | 'isDirectToCustomer' | 'sharedWithSubAdmin' | 'moderationStatus'>): boolean {
@@ -1366,6 +1480,22 @@ export function isMessageVisibleToSubAdmin(m: Pick<ChatMessage, 'senderRole' | '
     m.moderationStatus !== 'rejected' &&
     m.moderationStatus !== 'pending_moderation'
   );
+}
+
+/**
+ * Strict customer visibility gate:
+ * Every message sent (or edited) by a Sub-Admin MUST have moderationStatus === 'approved'
+ * (explicitly approved by Super Admin) before the Customer can receive or see it.
+ */
+export function isMessageVisibleToCustomer(
+  m: Pick<ChatMessage, 'senderRole' | 'isDeleted' | 'moderationStatus'>
+): boolean {
+  if (m.isDeleted) return false;
+  if (m.moderationStatus === 'rejected') return false;
+  if (m.senderRole === 'sub_admin') {
+    return m.moderationStatus === 'approved';
+  }
+  return true;
 }
 
 export async function sendMessage(msg: Omit<ChatMessage, 'id' | 'createdAt'>): Promise<string> {
@@ -1489,12 +1619,35 @@ export async function markConversationRead(conversationId: string, role: UserRol
   }
 }
 
+function filterMessagesForRole(msgs: ChatMessage[], userRole: string): ChatMessage[] {
+  // Filter out deleted messages
+  let filtered = msgs.filter(m => !m.isDeleted);
+
+  // If user is sub_admin, strictly apply Sub Admin visibility filter
+  if (userRole === 'sub_admin') {
+    filtered = filtered.filter(isMessageVisibleToSubAdmin);
+  }
+
+  // If user is customer, strictly require explicit Super Admin approval on ALL Sub-Admin messages
+  if (userRole === 'customer') {
+    filtered = filtered.filter(isMessageVisibleToCustomer);
+  }
+
+  // Sort ascending by creation time (safe against missing timestamps)
+  filtered.sort((a, b) => {
+    const tA = new Date(a.createdAt || 0).getTime() || 0;
+    const tB = new Date(b.createdAt || 0).getTime() || 0;
+    return tA - tB;
+  });
+
+  return filtered;
+}
+
 export function subscribeToMessages(
   conversationId: string,
   userRole: string,
   callback: (messages: ChatMessage[]) => void
 ) {
-  const path = 'messages';
   const q = query(
     collection(db, 'messages'),
     where('conversationId', '==', conversationId)
@@ -1503,33 +1656,65 @@ export function subscribeToMessages(
   return onSnapshot(
     q,
     (snapshot) => {
-      let msgs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as ChatMessage));
-      
-      // Filter out deleted messages
-      msgs = msgs.filter(m => !m.isDeleted);
-
-      // If user is sub_admin, strictly apply Sub Admin visibility filter
-      if (userRole === 'sub_admin') {
-        msgs = msgs.filter(isMessageVisibleToSubAdmin);
-      }
-
-      // If user is customer, strictly hide rejected messages AND any Sub-Admin message awaiting Super Admin approval
-      if (userRole === 'customer') {
-        msgs = msgs.filter(m => {
-          if (m.moderationStatus === 'rejected') return false;
-          if (m.senderRole === 'sub_admin' && m.moderationStatus === 'pending_moderation') return false;
-          return true;
-        });
-      }
-
-      // Sort ascending by creation time
-      msgs.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-      callback(msgs);
+      const msgs = snapshot.docs.map(d => ({ ...d.data(), id: d.id } as ChatMessage));
+      callback(filterMessagesForRole(msgs, userRole));
     },
     (error) => {
       console.warn('Real-time message subscription notice:', error?.message || error);
     }
   );
+}
+
+export function subscribeToMessagesForConversations(
+  conversationIds: string[],
+  userRole: string,
+  callback: (messages: ChatMessage[]) => void
+) {
+  const uniqueIds = Array.from(new Set(conversationIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    callback([]);
+    return () => {};
+  }
+  if (uniqueIds.length === 1) {
+    return subscribeToMessages(uniqueIds[0], userRole, callback);
+  }
+
+  // Subscribe to each conversation ID independently and merge/deduplicate cleanly
+  const buckets = new Map<string, ChatMessage[]>();
+  const emitMerged = () => {
+    const mergedMap = new Map<string, ChatMessage>();
+    buckets.forEach((list) => {
+      list.forEach((m) => mergedMap.set(m.id, m));
+    });
+    callback(filterMessagesForRole(Array.from(mergedMap.values()), userRole));
+  };
+
+  const unsubscribers = uniqueIds.map((convId) => {
+    const q = query(collection(db, 'messages'), where('conversationId', '==', convId));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        buckets.set(
+          convId,
+          snapshot.docs.map(d => ({ ...d.data(), id: d.id } as ChatMessage))
+        );
+        emitMerged();
+      },
+      (error) => {
+        console.warn('Real-time multi-conversation subscription notice:', error?.message || error);
+      }
+    );
+  });
+
+  return () => {
+    unsubscribers.forEach((unsub) => {
+      try {
+        unsub();
+      } catch {
+        // ignore cleanup errors
+      }
+    });
+  };
 }
 
 export async function getPendingModerationMessages(): Promise<ChatMessage[]> {
@@ -1538,9 +1723,9 @@ export async function getPendingModerationMessages(): Promise<ChatMessage[]> {
     const q = query(collection(db, 'messages'), where('moderationStatus', '==', 'pending_moderation'));
     const snap = await getDocs(q);
     const msgs = snap.docs
-      .map(d => ({ id: d.id, ...d.data() } as ChatMessage))
+      .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
       .filter(m => !m.isDeleted);
-    return msgs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return msgs.sort((a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -1552,9 +1737,9 @@ export function subscribeToPendingModerationMessages(callback: (messages: ChatMe
     q,
     (snapshot) => {
       const msgs = snapshot.docs
-        .map(d => ({ id: d.id, ...d.data() } as ChatMessage))
+        .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
         .filter(m => !m.isDeleted)
-        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        .sort((a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0));
       callback(msgs);
     },
     (err) => {
@@ -1575,37 +1760,35 @@ export async function moderateMessage(
     const now = new Date().toISOString();
     const msgRef = doc(db, 'messages', messageId);
     const msgSnap = await getDoc(msgRef);
-    const existingMsg = msgSnap.exists() ? (msgSnap.data() as ChatMessage) : null;
+    const existingMsg = msgSnap.exists() ? ({ ...msgSnap.data(), id: msgSnap.id } as ChatMessage) : null;
     const isSubAdminOutgoing = existingMsg?.senderRole === 'sub_admin';
     const isApproved = status === 'approved';
     const targetConvId = conversationId || existingMsg?.conversationId || '';
 
     if (isSubAdminOutgoing) {
       // Sub-Admin -> Customer approval flow:
-      // Sub-Admin always retains visibility of their own sent message; Customer only receives it when approved.
+      // Sub-Admin always retains visibility of their own sent message; Customer receives it immediately once approved.
       await updateDoc(msgRef, {
         moderationStatus: status,
         sharedWithSubAdmin: true,
         hiddenFromSubAdmin: false,
-        rejectionReason: reason || ''
+        rejectionReason: reason || '',
+        ...(isApproved ? { approvedAt: now } : {})
       });
 
       if (targetConvId) {
         try {
           const convRef = doc(db, 'conversations', targetConvId);
           const convSnap = await getDoc(convRef);
-          const curUnreadCust = convSnap.exists() ? ((convSnap.data() as Conversation).unreadCustomerCount || 0) : 0;
+          const convData = convSnap.exists() ? (convSnap.data() as Conversation) : null;
+          const curUnreadCust = convData?.unreadCustomerCount || 0;
 
           const q = query(collection(db, 'messages'), where('conversationId', '==', targetConvId));
           const remSnap = await getDocs(q);
           const customerVisibleMsgs = remSnap.docs
-            .map(d => ({ id: d.id, ...d.data() } as ChatMessage))
-            .filter(m =>
-              !m.isDeleted &&
-              m.moderationStatus !== 'rejected' &&
-              !(m.senderRole === 'sub_admin' && m.moderationStatus === 'pending_moderation')
-            )
-            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
+            .filter(isMessageVisibleToCustomer)
+            .sort((a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0));
 
           const latestCust = customerVisibleMsgs[0];
           const custPreview = latestCust
@@ -1617,25 +1800,52 @@ export async function moderateMessage(
               )
             : '';
 
+          const deliveredText =
+            (existingMsg?.showOriginalToCustomer
+              ? existingMsg?.originalText || existingMsg?.text
+              : existingMsg?.customerDisplayText || existingMsg?.text) ||
+            messageText ||
+            custPreview ||
+            'Message approved';
+
           const convUpdate: Record<string, any> = {
-            lastMessage: custPreview,
+            id: targetConvId,
+            lastMessage: isApproved ? deliveredText : custPreview,
             updatedAt: now
           };
 
           if (isApproved) {
-            const deliveredText =
-              (existingMsg?.showOriginalToCustomer
-                ? existingMsg?.originalText || existingMsg?.text
-                : existingMsg?.customerDisplayText || existingMsg?.text) ||
-              messageText ||
-              custPreview ||
-              'Message approved';
-            convUpdate.lastMessage = deliveredText;
             convUpdate.lastMessageTime = now;
             convUpdate.unreadCustomerCount = curUnreadCust + 1;
           }
 
-          await updateDoc(convRef, convUpdate);
+          await setDoc(convRef, convUpdate, { merge: true });
+
+          // Also notify any sibling conversation belonging to the same customer email (in case of legacy duplicate UIDs)
+          const targetEmail = (convData?.customerEmail || '').toLowerCase().trim();
+          if (isApproved && targetEmail) {
+            try {
+              const allConvsSnap = await getDocs(collection(db, 'conversations'));
+              for (const siblingDoc of allConvsSnap.docs) {
+                if (siblingDoc.id === targetConvId) continue;
+                const sibling = siblingDoc.data() as Conversation;
+                if ((sibling.customerEmail || '').toLowerCase().trim() === targetEmail) {
+                  await setDoc(
+                    doc(db, 'conversations', siblingDoc.id),
+                    {
+                      lastMessage: deliveredText,
+                      lastMessageTime: now,
+                      unreadCustomerCount: (sibling.unreadCustomerCount || 0) + 1,
+                      updatedAt: now
+                    },
+                    { merge: true }
+                  ).catch(() => {});
+                }
+              }
+            } catch {
+              // ignore sibling sync errors
+            }
+          }
         } catch (e) {
           console.warn('Notice updating conversation on sub-admin approval:', e);
         }
@@ -1713,14 +1923,16 @@ export async function editMessage(
       editedBy
     });
 
-    // Update conversation lastMessage so customer sees the new message preview,
+    // Update conversation lastMessage ONLY if this message is already approved/visible to customer,
     // while subAdminLastMessage is ONLY updated if this message is visible to Sub-Admin!
     if (current.conversationId) {
       try {
         const convUpdate: Record<string, any> = {
-          lastMessage: newText,
           updatedAt: new Date().toISOString()
         };
+        if (isMessageVisibleToCustomer(current)) {
+          convUpdate.lastMessage = newText;
+        }
         if (isMessageVisibleToSubAdmin(current)) {
           convUpdate.subAdminLastMessage = originalText;
         }
@@ -1787,6 +1999,10 @@ export async function silentEditSubAdminMessage(
           ]
         : existingHistory;
 
+    // If a Sub-Admin edits a message, ALWAYS route it back to Super Admin approval
+    // so NO Sub-Admin text (new or edited) can ever reach a customer without Super Admin approval.
+    const editedBySubAdmin = (editedByRole || 'sub_admin') === 'sub_admin';
+
     await updateDoc(msgRef, {
       text: trimmed,
       originalText: trimmed,
@@ -1797,7 +2013,13 @@ export async function silentEditSubAdminMessage(
       editedBy: deleteField(),
       silentOriginalText: firstOriginal,
       silentEditHistory: nextHistory,
-      lastSilentEditedAt: now
+      lastSilentEditedAt: now,
+      ...(editedBySubAdmin
+        ? {
+            moderationStatus: 'pending_moderation',
+            approvedAt: deleteField()
+          }
+        : {})
     });
 
     if (current.conversationId) {
@@ -1805,16 +2027,24 @@ export async function silentEditSubAdminMessage(
         const q = query(collection(db, 'messages'), where('conversationId', '==', current.conversationId));
         const allSnap = await getDocs(q);
         const nonDeleted = allSnap.docs
-          .map(d => ({ id: d.id, ...d.data() } as ChatMessage))
+          .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
           .filter(m => !m.isDeleted && m.moderationStatus !== 'rejected')
-          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          .sort((a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0));
 
-        const customerVisible = nonDeleted.filter(
-          m => !(m.senderRole === 'sub_admin' && m.moderationStatus === 'pending_moderation')
-        );
+        const customerVisible = nonDeleted.filter(isMessageVisibleToCustomer);
         const convUpdate: Record<string, any> = {};
         if (customerVisible[0]?.id === messageId) {
           convUpdate.lastMessage = trimmed;
+        } else if (editedBySubAdmin) {
+          const latestApproved = customerVisible[0];
+          convUpdate.lastMessage = latestApproved
+            ? (
+                (latestApproved.showOriginalToCustomer
+                  ? latestApproved.originalText || latestApproved.text
+                  : latestApproved.customerDisplayText || latestApproved.text) ||
+                (latestApproved.attachmentType ? `[${latestApproved.attachmentType.toUpperCase()}]` : '')
+              )
+            : '';
         }
         const subVisible = nonDeleted.filter(isMessageVisibleToSubAdmin);
         if (subVisible[0]?.id === messageId) {
@@ -2820,7 +3050,11 @@ export function subscribeToSubAdminCustomers(
       });
 
       const all = snapshot.docs.map(d => {
-        const u = d.data() as UserProfile;
+        const data = d.data() as UserProfile;
+        const u: UserProfile = {
+          ...data,
+          uid: d.id
+        };
         if (u.assignedSubAdminName && (u.assignedSubAdminName.includes('Regional Dispatch Lead') || u.assignedSubAdminName.includes('Marcus Vance'))) {
           u.assignedSubAdminName = 'Company Support';
         }

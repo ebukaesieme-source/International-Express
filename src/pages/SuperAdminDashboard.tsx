@@ -79,6 +79,7 @@ import {
   updateShipment,
   deleteShipment,
   getAllConversations,
+  subscribeToAllConversations,
   getOrCreateConversation,
   getPendingModerationMessages,
   subscribeToPendingModerationMessages,
@@ -460,12 +461,16 @@ export const SuperAdminDashboard: React.FC = () => {
     const unsubSubAdmins = subscribeToAllSubAdmins((liveSubAdmins) => {
       setSubAdmins(liveSubAdmins);
     });
+    const unsubConversations = subscribeToAllConversations((liveConvs) => {
+      setConversations(liveConvs);
+    });
     return () => {
       unsubSettings();
       unsubPending();
       unsubAudits();
       unsubCustomers();
       unsubSubAdmins();
+      unsubConversations();
     };
   }, []);
 
@@ -989,6 +994,30 @@ export const SuperAdminDashboard: React.FC = () => {
     } catch (err) {
       console.error(err);
       showToast('Failed to block message.', 'error');
+    }
+  };
+
+  const handleApproveAllSubAdminMessages = async () => {
+    const pendingSubAdminMsgs = pendingMessages.filter(m => m.senderRole === 'sub_admin');
+    if (pendingSubAdminMsgs.length === 0) return;
+    try {
+      for (const msg of pendingSubAdminMsgs) {
+        const summaryText =
+          msg.customerDisplayText ||
+          msg.text ||
+          (msg.attachmentType ? `[${msg.attachmentType.toUpperCase()}] ${msg.attachmentName || 'Attachment'}` : 'Attachment');
+        await moderateMessage(msg.id, 'approved', msg.conversationId, summaryText);
+      }
+      await addAuditLog(
+        'sub_admin_messages_bulk_approved',
+        userProfile?.fullName || 'Super Admin',
+        'super_admin',
+        `Super Admin approved ${pendingSubAdminMsgs.length} Sub-Admin message(s) for delivery to customers.`
+      );
+      showToast(`Approved and delivered ${pendingSubAdminMsgs.length} Sub-Admin message(s) to customers.`);
+    } catch (err) {
+      console.error(err);
+      showToast('Failed to approve all Sub-Admin messages.', 'error');
     }
   };
 
@@ -3015,8 +3044,22 @@ export const SuperAdminDashboard: React.FC = () => {
                     Every message a Sub-Admin sends to a Customer waits here for Super Admin approval before the customer can receive it, along with held customer photos and receipts.
                   </p>
                 </div>
-                <div className="text-xs font-bold px-3 py-1 rounded-full bg-amber-100 text-amber-800">
-                  {pendingMessages.length} Awaiting Approval
+                <div className="flex items-center gap-2 flex-wrap">
+                  {pendingMessages.filter(m => m.senderRole === 'sub_admin').length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleApproveAllSubAdminMessages}
+                      className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-xs transition-colors flex items-center space-x-1.5 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>
+                        Approve All Sub-Admin Messages ({pendingMessages.filter(m => m.senderRole === 'sub_admin').length})
+                      </span>
+                    </button>
+                  )}
+                  <div className="text-xs font-bold px-3 py-1 rounded-full bg-amber-100 text-amber-800">
+                    {pendingMessages.length} Awaiting Approval
+                  </div>
                 </div>
               </div>
 
@@ -3075,6 +3118,11 @@ export const SuperAdminDashboard: React.FC = () => {
                                 {msg.attachmentType === 'image' ? 'Photo / Receipt' : msg.attachmentType === 'document' ? 'Receipt / Document' : 'Media Attachment'}
                               </span>
                             )}
+                            {isSubAdminOutgoing && msg.silentEditHistory && msg.silentEditHistory.length > 0 && (
+                              <span className="text-[10px] uppercase font-extrabold px-2 py-0.5 rounded bg-amber-500 text-white">
+                                Edited — Re-Approval Required
+                              </span>
+                            )}
                             <span className="text-xs text-gray-400 font-mono">
                               {new Date(msg.createdAt).toLocaleString()}
                             </span>
@@ -3084,6 +3132,17 @@ export const SuperAdminDashboard: React.FC = () => {
                             <p className="text-xs text-gray-800 bg-white p-3 rounded-xl border border-gray-200 whitespace-pre-wrap break-words">
                               {msg.text}
                             </p>
+                          )}
+
+                          {isSubAdminOutgoing && msg.silentEditHistory && msg.silentEditHistory.length > 0 && (
+                            <div className="text-[11px] bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-amber-950 space-y-1">
+                              <div className="font-extrabold uppercase text-[10px] text-amber-800">
+                                Previous Message Before Sub-Admin Edit:
+                              </div>
+                              <div className="whitespace-pre-wrap break-words text-gray-700">
+                                {msg.silentEditHistory[msg.silentEditHistory.length - 1]?.previousText || msg.silentOriginalText}
+                              </div>
+                            </div>
                           )}
 
                           {msg.attachmentUrl && (() => {
