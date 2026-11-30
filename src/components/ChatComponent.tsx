@@ -45,7 +45,8 @@ import {
   markConversationRead,
   isMessageOlderThanOneWeek,
   updateMessageOneWeekAccess,
-  updateConversationOneWeekAccess
+  updateConversationOneWeekAccess,
+  toggleHideMessageForCustomer
 } from '../services/cargoService';
 
 interface ChatComponentProps {
@@ -531,6 +532,32 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
     }
   };
 
+  const handleToggleHideMessageForCustomer = async (
+    msg: ChatMessage,
+    hideForCustomer: boolean
+  ) => {
+    if (!isSuperAdmin) return;
+    try {
+      await toggleHideMessageForCustomer(msg.id, hideForCustomer);
+      const authorLabel =
+        msg.senderRole === 'sub_admin'
+          ? 'Sub-Admin'
+          : msg.senderRole === 'super_admin'
+          ? 'Super Admin'
+          : 'Customer';
+      await addAuditLog(
+        hideForCustomer ? 'hide_message_for_customer_on' : 'hide_message_for_customer_off',
+        currentUserProfile.fullName,
+        currentUserProfile.role,
+        `Super Admin turned "Hide Message for Customer" ${hideForCustomer ? 'ON' : 'OFF'} for ${authorLabel} message ID ${msg.id}.`,
+        msg.id
+      ).catch(() => {});
+    } catch (err) {
+      console.error('Failed to toggle Hide Message for Customer:', err);
+      setChatError('Failed to update message visibility for customer. Please try again.');
+    }
+  };
+
   const handleDelete = (msg: ChatMessage) => {
     if (isSubAdmin && msg.senderRole !== 'sub_admin') return;
     setChatError(null);
@@ -583,11 +610,12 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Live visible messages (keeps long-open customer/sub-admin tabs in sync with the silent 7-day rule)
+  // Live visible messages (keeps long-open customer/sub-admin tabs in sync with visibility rules)
   const displayedMessages = React.useMemo(() => {
     void expiryTick;
     if (isSuperAdmin) return messages;
     return messages.filter((m) => {
+      if (isCustomer && m.hiddenFromCustomer === true) return false;
       if (!isMessageOlderThanOneWeek(m)) return true;
       if (isCustomer) return m.allowAfterOneWeekForCustomer === true;
       if (isSubAdmin) return m.allowAfterOneWeekForSubAdmin === true;
@@ -969,6 +997,35 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                         <span>Edit for Customer</span>
                       </button>
 
+                      {/* Super Admin special control: Hide Message for Customer */}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleToggleHideMessageForCustomer(msg, msg.hiddenFromCustomer !== true)
+                        }
+                        className={`px-2 py-0.5 rounded font-extrabold flex items-center space-x-1 transition-colors cursor-pointer shadow-2xs border ${
+                          msg.hiddenFromCustomer === true
+                            ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-amber-200'
+                            : isMe
+                            ? 'bg-slate-900/45 hover:bg-slate-900/70 text-amber-200 border-amber-300/40'
+                            : 'bg-slate-800 hover:bg-slate-900 text-amber-200 border-slate-700'
+                        }`}
+                        title={
+                          msg.hiddenFromCustomer === true
+                            ? 'Hide Message for Customer is ON — customer cannot see this message. Click to show it to customer again.'
+                            : 'Click to hide this message from the customer.'
+                        }
+                      >
+                        {msg.hiddenFromCustomer === true ? (
+                          <Eye className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <EyeOff className="w-3 h-3 shrink-0" />
+                        )}
+                        <span>
+                          Hide Message for Customer{msg.hiddenFromCustomer === true ? ': ON' : ''}
+                        </span>
+                      </button>
+
                       {/* Super Admin power to delete both Customer and Sub Admin messages */}
                       {isCustomerMsg && (
                         <button
@@ -1078,6 +1135,29 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                       </div>
                     );
                   })()}
+
+                  {/* Super-Admin-Only Indicator when "Hide Message for Customer" is active */}
+                  {isSuperAdmin && msg.hiddenFromCustomer === true && (
+                    <div
+                      className={`mb-2 px-2.5 py-1.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-[10px] font-extrabold ${
+                        isMe
+                          ? 'bg-amber-400/20 border-amber-300/60 text-amber-100'
+                          : 'bg-amber-100 border-amber-300 text-amber-950'
+                      }`}
+                    >
+                      <div className="flex items-center space-x-1.5">
+                        <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                        <span>Hide Message for Customer: ON (Customer cannot see this message)</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleHideMessageForCustomer(msg, false)}
+                        className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold cursor-pointer transition-colors"
+                      >
+                        Show to Customer
+                      </button>
+                    </div>
+                  )}
 
                   {/* Message Text */}
                   <div className={`text-sm leading-relaxed whitespace-pre-wrap ${msg.isDeleted ? 'italic opacity-70' : ''}`}>

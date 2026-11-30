@@ -1517,10 +1517,11 @@ export function isMessageVisibleToSubAdmin(
 export function isMessageVisibleToCustomer(
   m: Pick<
     ChatMessage,
-    'senderRole' | 'isDeleted' | 'moderationStatus' | 'allowAfterOneWeekForCustomer'
+    'senderRole' | 'isDeleted' | 'moderationStatus' | 'hiddenFromCustomer' | 'allowAfterOneWeekForCustomer'
   > & { createdAt?: string }
 ): boolean {
   if (m.isDeleted) return false;
+  if (m.hiddenFromCustomer === true) return false;
   if (m.moderationStatus === 'rejected') return false;
   if (isMessageOlderThanOneWeek(m) && m.allowAfterOneWeekForCustomer !== true) {
     return false;
@@ -2376,6 +2377,38 @@ export async function updateConversationOneWeekAccess(
     return updatedCount;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, 'messages');
+  }
+}
+
+/**
+ * Super Admin ONLY ("Hide Message for Customer"):
+ * Hides or restores any message (written by Super Admin, Sub Admin, or Customer) from the Customer's view
+ * without deleting it or notifying the Customer or Sub-Admin.
+ */
+export async function toggleHideMessageForCustomer(
+  messageId: string,
+  hideForCustomer: boolean
+): Promise<void> {
+  const path = `messages/${messageId}`;
+  try {
+    const msgRef = doc(db, 'messages', messageId);
+    const snap = await getDoc(msgRef);
+    if (!snap.exists()) return;
+    const existing = snap.data() as ChatMessage;
+
+    await setDoc(
+      msgRef,
+      {
+        hiddenFromCustomer: hideForCustomer
+      },
+      { merge: true }
+    );
+
+    if (existing.conversationId) {
+      await refreshConversationPreviewsForRoles(existing.conversationId);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

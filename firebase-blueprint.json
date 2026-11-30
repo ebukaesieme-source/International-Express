@@ -137,6 +137,9 @@
         "isDeleted": { "type": "boolean" },
         "deletedAt": { "type": "string" },
         "deletedBy": { "type": "string" },
+        "hiddenFromCustomer": { "type": "boolean" },
+        "allowAfterOneWeekForCustomer": { "type": "boolean" },
+        "allowAfterOneWeekForSubAdmin": { "type": "boolean" },
         "createdAt": { "type": "string" }
       },
       "required": ["conversationId", "senderId", "senderName", "senderRole", "createdAt"]
