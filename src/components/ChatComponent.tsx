@@ -42,7 +42,10 @@ import {
   updateSystemSettings,
   addAuditLog,
   subscribeToUserProfile,
-  markConversationRead
+  markConversationRead,
+  isMessageOlderThanOneWeek,
+  updateMessageOneWeekAccess,
+  updateConversationOneWeekAccess
 } from '../services/cargoService';
 
 interface ChatComponentProps {
@@ -89,6 +92,8 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
 
   // Lightbox for media viewing
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; name: string } | null>(null);
+  const [updatingBulkOneWeek, setUpdatingBulkOneWeek] = useState(false);
+  const [expiryTick, setExpiryTick] = useState(0);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -475,6 +480,57 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
     }
   };
 
+  const handleToggleOneWeekAccess = async (
+    msg: ChatMessage,
+    access: { customer?: boolean; subAdmin?: boolean }
+  ) => {
+    if (!isSuperAdmin) return;
+    try {
+      await updateMessageOneWeekAccess(msg.id, access);
+      const parts: string[] = [];
+      if (typeof access.customer === 'boolean') {
+        parts.push(`Customer ${access.customer ? 'ON' : 'OFF'}`);
+      }
+      if (typeof access.subAdmin === 'boolean') {
+        parts.push(`Sub-Admin ${access.subAdmin ? 'ON' : 'OFF'}`);
+      }
+      await addAuditLog(
+        'message_one_week_access_updated',
+        currentUserProfile.fullName,
+        currentUserProfile.role,
+        `Super Admin updated >7-day archive access (${parts.join(', ')}) for message ID ${msg.id}.`,
+        msg.id
+      ).catch(() => {});
+    } catch (err) {
+      console.error('Failed to update >7-day message access:', err);
+      setChatError('Failed to update message access. Please try again.');
+    }
+  };
+
+  const handleBulkOneWeekAccess = async (allowBoth: boolean) => {
+    if (!isSuperAdmin || updatingBulkOneWeek) return;
+    setUpdatingBulkOneWeek(true);
+    setChatError(null);
+    try {
+      const targetIds = resolvedConvIds.length > 0 ? resolvedConvIds : [conversation.id];
+      const count = await updateConversationOneWeekAccess(targetIds, allowBoth);
+      if (count > 0) {
+        await addAuditLog(
+          allowBoth ? 'conversation_one_week_access_restored' : 'conversation_one_week_access_hidden',
+          currentUserProfile.fullName,
+          currentUserProfile.role,
+          `Super Admin ${allowBoth ? 'restored' : 'hid'} ${count} >7-day message(s) for Customer & Sub-Admin in conversation ${conversation.customerName}.`,
+          conversation.id
+        ).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Failed to bulk update >7-day access:', err);
+      setChatError('Failed to update older message access. Please try again.');
+    } finally {
+      setUpdatingBulkOneWeek(false);
+    }
+  };
+
   const handleDelete = (msg: ChatMessage) => {
     if (isSubAdmin && msg.senderRole !== 'sub_admin') return;
     setChatError(null);
@@ -518,6 +574,46 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
   const isSuperAdmin = currentUserProfile.role === 'super_admin';
   const isSubAdmin = currentUserProfile.role === 'sub_admin';
   const isCustomer = currentUserProfile.role === 'customer';
+
+  // Periodically re-check timestamps silently so long-open sessions also enforce the 7-day rule cleanly
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setExpiryTick(t => t + 1);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Live visible messages (keeps long-open customer/sub-admin tabs in sync with the silent 7-day rule)
+  const displayedMessages = React.useMemo(() => {
+    void expiryTick;
+    if (isSuperAdmin) return messages;
+    return messages.filter((m) => {
+      if (!isMessageOlderThanOneWeek(m)) return true;
+      if (isCustomer) return m.allowAfterOneWeekForCustomer === true;
+      if (isSubAdmin) return m.allowAfterOneWeekForSubAdmin === true;
+      return true;
+    });
+  }, [messages, isSuperAdmin, isCustomer, isSubAdmin, expiryTick]);
+
+  // Super-Admin-ONLY summary of >7-day Sub-Admin & Customer messages in this chat
+  const overOneWeekSummary = React.useMemo(() => {
+    void expiryTick;
+    if (!isSuperAdmin) {
+      return { total: 0, restoredAny: 0, hiddenAny: 0 };
+    }
+    let total = 0;
+    let restoredAny = 0;
+    let hiddenAny = 0;
+    messages.forEach((m) => {
+      if (!isMessageOlderThanOneWeek(m)) return;
+      total += 1;
+      const custOn = m.allowAfterOneWeekForCustomer === true;
+      const subOn = m.allowAfterOneWeekForSubAdmin === true;
+      if (custOn || subOn) restoredAny += 1;
+      if (!custOn || !subOn) hiddenAny += 1;
+    });
+    return { total, restoredAny, hiddenAny };
+  }, [messages, isSuperAdmin, expiryTick]);
 
   // Customer presence helper (calculates Active Online or how many hours offline)
   const getCustomerPresenceInfo = () => {
@@ -621,9 +717,9 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
               <span className="text-[10px] font-mono font-black px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-400/30 flex items-center space-x-1 shrink-0">
                 <span className="text-gray-300">Signs of Messages:</span>
                 <strong className="text-white">
-                  {messages.length > 0 ? `Sign #1 – #${messages.length}` : '0 msgs'}
+                  {displayedMessages.length > 0 ? `Sign #1 – #${displayedMessages.length}` : '0 msgs'}
                 </strong>
-                <span className="text-blue-200 text-[9px]">({messages.length})</span>
+                <span className="text-blue-200 text-[9px]">({displayedMessages.length})</span>
               </span>
             </div>
             <p className="text-[11px] sm:text-xs text-gray-400 truncate">
@@ -693,14 +789,51 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
         </div>
       </div>
 
+      {/* Super-Admin-ONLY Bar for >7-day Sub-Admin & Customer Messages (never visible to Customer or Sub-Admin) */}
+      {isSuperAdmin && overOneWeekSummary.total > 0 && (
+        <div className="bg-slate-900 text-slate-100 px-3 sm:px-4 py-2 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+          <div className="flex items-center space-x-2 min-w-0">
+            <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="font-bold text-slate-100">
+              {overOneWeekSummary.total} {overOneWeekSummary.total === 1 ? 'message' : 'messages'} older than 7 days
+            </span>
+            <span className="text-[10px] text-slate-400 hidden sm:inline">
+              (Super Admin only by default • {overOneWeekSummary.restoredAny} with access granted)
+            </span>
+          </div>
+          <div className="flex items-center space-x-1.5 shrink-0">
+            {overOneWeekSummary.hiddenAny > 0 && (
+              <button
+                type="button"
+                disabled={updatingBulkOneWeek}
+                onClick={() => handleBulkOneWeekAccess(true)}
+                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[10px] font-extrabold cursor-pointer transition-colors"
+              >
+                Give Access Back (All)
+              </button>
+            )}
+            {overOneWeekSummary.restoredAny > 0 && (
+              <button
+                type="button"
+                disabled={updatingBulkOneWeek}
+                onClick={() => handleBulkOneWeekAccess(false)}
+                className="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-slate-100 border border-slate-600 text-[10px] font-bold cursor-pointer transition-colors"
+              >
+                Hide Again (All)
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Messages Scroll Area */}
       <div className="flex-1 p-4 overflow-y-auto space-y-4">
-        {messages.length === 0 ? (
+        {displayedMessages.length === 0 ? (
           <div className="text-center py-20 text-gray-400 text-xs">
             No previous messages in this corridor. Send a message to start direct communication.
           </div>
         ) : (
-          messages.map((msg, msgIndex) => {
+          displayedMessages.map((msg, msgIndex) => {
             const isCustomerMsg = msg.senderRole === 'customer';
             const isSubAdminMsg = msg.senderRole === 'sub_admin';
             const isSuperAdminMsg = msg.senderRole === 'super_admin';
@@ -1208,6 +1341,88 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                             Give Access to Sub-Admin
                           </button>
                         )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Super-Admin-ONLY >7-Day Access Control on Sub-Admin & Customer Messages (completely hidden from Customer & Sub-Admin) */}
+                  {isSuperAdmin && (isSubAdminMsg || isCustomerMsg) && isMessageOlderThanOneWeek(msg) && (() => {
+                    const custAllowed = msg.allowAfterOneWeekForCustomer === true;
+                    const subAllowed = msg.allowAfterOneWeekForSubAdmin === true;
+                    const bothAllowed = custAllowed && subAllowed;
+                    return (
+                      <div
+                        className={`mt-2 pt-2 border-t flex flex-col gap-1.5 text-[10px] ${
+                          isMe
+                            ? 'border-amber-300/40 bg-slate-950/35 -mx-2 px-2 py-1.5 rounded-xl'
+                            : 'border-amber-300 bg-amber-50/90 -mx-2 px-2 py-1.5 rounded-xl'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className={`flex items-center space-x-1 font-extrabold ${
+                            isMe ? 'text-amber-200' : 'text-amber-900'
+                          }`}>
+                            <Clock className="w-3 h-3 shrink-0" />
+                            <span>
+                              {bothAllowed
+                                ? '>7 Days • Access Restored (Customer & Sub-Admin)'
+                                : custAllowed || subAllowed
+                                ? '>7 Days • Partial Access Restored'
+                                : '>7 Days • Super Admin Only (Hidden)'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleToggleOneWeekAccess(msg, {
+                                customer: !bothAllowed,
+                                subAdmin: !bothAllowed
+                              })
+                            }
+                            className={`px-2 py-0.5 rounded-lg font-extrabold cursor-pointer transition-colors ${
+                              bothAllowed
+                                ? isMe
+                                  ? 'bg-white/15 hover:bg-white/25 text-white border border-white/25'
+                                  : 'bg-red-100 hover:bg-red-200 text-red-800'
+                                : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                            }`}
+                          >
+                            {bothAllowed ? 'Hide from Both' : 'Give Both Access'}
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleToggleOneWeekAccess(msg, { customer: !custAllowed })
+                            }
+                            className={`px-2 py-0.5 rounded-md font-bold cursor-pointer transition-colors border ${
+                              custAllowed
+                                ? 'bg-emerald-600/90 hover:bg-emerald-600 text-white border-emerald-500'
+                                : isMe
+                                ? 'bg-white/10 hover:bg-white/20 text-blue-100 border-white/20'
+                                : 'bg-white hover:bg-gray-100 text-gray-700 border-gray-300'
+                            }`}
+                          >
+                            Customer: {custAllowed ? 'ON' : 'OFF'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleToggleOneWeekAccess(msg, { subAdmin: !subAllowed })
+                            }
+                            className={`px-2 py-0.5 rounded-md font-bold cursor-pointer transition-colors border ${
+                              subAllowed
+                                ? 'bg-emerald-600/90 hover:bg-emerald-600 text-white border-emerald-500'
+                                : isMe
+                                ? 'bg-white/10 hover:bg-white/20 text-blue-100 border-white/20'
+                                : 'bg-white hover:bg-gray-100 text-gray-700 border-gray-300'
+                            }`}
+                          >
+                            Sub-Admin: {subAllowed ? 'ON' : 'OFF'}
+                          </button>
+                        </div>
                       </div>
                     );
                   })()}

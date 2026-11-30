@@ -233,6 +233,8 @@ export interface ChatMessage {
   isDeleted?: boolean;
   deletedAt?: string;
   deletedBy?: string;
+  allowAfterOneWeekForCustomer?: boolean;
+  allowAfterOneWeekForSubAdmin?: boolean;
   createdAt: string;
 }
 

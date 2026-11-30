@@ -1463,11 +1463,37 @@ export function subscribeToCustomerConversations(
   );
 }
 
-export function isMessageVisibleToSubAdmin(m: Pick<ChatMessage, 'senderRole' | 'isDeleted' | 'hiddenFromSubAdmin' | 'isDirectToCustomer' | 'sharedWithSubAdmin' | 'moderationStatus'>): boolean {
+export const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function isMessageOlderThanOneWeek(
+  m: Pick<ChatMessage, 'senderRole'> & { createdAt?: string }
+): boolean {
+  if (m.senderRole !== 'sub_admin' && m.senderRole !== 'customer') return false;
+  if (!m.createdAt) return false;
+  const createdMs = new Date(m.createdAt).getTime();
+  if (!Number.isFinite(createdMs) || createdMs <= 0) return false;
+  return Date.now() - createdMs > ONE_WEEK_MS;
+}
+
+export function isMessageVisibleToSubAdmin(
+  m: Pick<
+    ChatMessage,
+    | 'senderRole'
+    | 'isDeleted'
+    | 'hiddenFromSubAdmin'
+    | 'isDirectToCustomer'
+    | 'sharedWithSubAdmin'
+    | 'moderationStatus'
+    | 'allowAfterOneWeekForSubAdmin'
+  > & { createdAt?: string }
+): boolean {
   if (m.isDeleted) return false;
   if (m.senderRole === 'super_admin') {
     if (m.hiddenFromSubAdmin === true) return false;
     return m.sharedWithSubAdmin === true;
+  }
+  if (isMessageOlderThanOneWeek(m) && m.allowAfterOneWeekForSubAdmin !== true) {
+    return false;
   }
   if (m.hiddenFromSubAdmin === true || m.isDirectToCustomer === true || m.sharedWithSubAdmin === false) {
     return false;
@@ -1486,12 +1512,19 @@ export function isMessageVisibleToSubAdmin(m: Pick<ChatMessage, 'senderRole' | '
  * Strict customer visibility gate:
  * Every message sent (or edited) by a Sub-Admin MUST have moderationStatus === 'approved'
  * (explicitly approved by Super Admin) before the Customer can receive or see it.
+ * Sub-Admin & Customer messages older than 7 days are silently hidden unless Super Admin grants access back.
  */
 export function isMessageVisibleToCustomer(
-  m: Pick<ChatMessage, 'senderRole' | 'isDeleted' | 'moderationStatus'>
+  m: Pick<
+    ChatMessage,
+    'senderRole' | 'isDeleted' | 'moderationStatus' | 'allowAfterOneWeekForCustomer'
+  > & { createdAt?: string }
 ): boolean {
   if (m.isDeleted) return false;
   if (m.moderationStatus === 'rejected') return false;
+  if (isMessageOlderThanOneWeek(m) && m.allowAfterOneWeekForCustomer !== true) {
+    return false;
+  }
   if (m.senderRole === 'sub_admin') {
     return m.moderationStatus === 'approved';
   }
@@ -2147,13 +2180,8 @@ export async function toggleMessageOriginalForCustomer(
         const q = query(collection(db, 'messages'), where('conversationId', '==', current.conversationId));
         const remSnap = await getDocs(q);
         const nonDeleted = remSnap.docs
-          .map(d => ({ id: d.id, ...d.data() } as ChatMessage))
-          .filter(
-            m =>
-              !m.isDeleted &&
-              m.moderationStatus !== 'rejected' &&
-              !(m.senderRole === 'sub_admin' && m.moderationStatus === 'pending_moderation')
-          )
+          .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
+          .filter(isMessageVisibleToCustomer)
           .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
         if (nonDeleted[0]?.id === messageId) {
@@ -2232,6 +2260,125 @@ export async function toggleMessageSubAdminAccess(
   }
 }
 
+async function refreshConversationPreviewsForRoles(convId: string): Promise<void> {
+  if (!convId) return;
+  try {
+    const q = query(collection(db, 'messages'), where('conversationId', '==', convId));
+    const snap = await getDocs(q);
+    const msgs = snap.docs
+      .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
+      .filter(m => !m.isDeleted)
+      .sort((a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0));
+
+    const latestCustomer = msgs.filter(isMessageVisibleToCustomer)[0];
+    const latestSub = msgs.filter(isMessageVisibleToSubAdmin)[0];
+
+    await updateDoc(doc(db, 'conversations', convId), {
+      lastMessage: latestCustomer
+        ? (
+            (latestCustomer.showOriginalToCustomer
+              ? latestCustomer.originalText || latestCustomer.text
+              : latestCustomer.customerDisplayText || latestCustomer.text) ||
+            (latestCustomer.attachmentType ? `[${latestCustomer.attachmentType.toUpperCase()}]` : '')
+          )
+        : '',
+      subAdminLastMessage: latestSub
+        ? (latestSub.originalText || latestSub.text || (latestSub.attachmentType ? `[${latestSub.attachmentType.toUpperCase()}]` : ''))
+        : '',
+      updatedAt: new Date().toISOString()
+    });
+  } catch (err) {
+    console.warn('Notice refreshing conversation previews:', err);
+  }
+}
+
+/**
+ * Super Admin ONLY: Grant or revoke visibility for a Sub-Admin or Customer message older than 7 days.
+ */
+export async function updateMessageOneWeekAccess(
+  messageId: string,
+  access: { customer?: boolean; subAdmin?: boolean }
+): Promise<void> {
+  const path = `messages/${messageId}`;
+  try {
+    const msgRef = doc(db, 'messages', messageId);
+    const snap = await getDoc(msgRef);
+    if (!snap.exists()) return;
+    const existing = snap.data() as ChatMessage;
+
+    const payload: Record<string, boolean> = {};
+    if (typeof access.customer === 'boolean') {
+      payload.allowAfterOneWeekForCustomer = access.customer;
+    }
+    if (typeof access.subAdmin === 'boolean') {
+      payload.allowAfterOneWeekForSubAdmin = access.subAdmin;
+    }
+    if (Object.keys(payload).length === 0) return;
+
+    await setDoc(msgRef, payload, { merge: true });
+
+    if (existing.conversationId) {
+      await refreshConversationPreviewsForRoles(existing.conversationId);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Super Admin ONLY: Bulk grant or revoke visibility for all >7-day Sub-Admin & Customer messages
+ * across one or more linked conversations.
+ */
+export async function updateConversationOneWeekAccess(
+  conversationIds: string[],
+  allowBoth: boolean
+): Promise<number> {
+  const uniqueConvIds = Array.from(new Set(conversationIds.filter(Boolean)));
+  if (uniqueConvIds.length === 0) return 0;
+
+  let updatedCount = 0;
+  try {
+    const touchedConvIds = new Set<string>();
+    for (const convId of uniqueConvIds) {
+      const q = query(collection(db, 'messages'), where('conversationId', '==', convId));
+      const snap = await getDocs(q);
+      const updates: Promise<void>[] = [];
+
+      snap.docs.forEach((d) => {
+        const msg = { ...d.data(), id: d.id } as ChatMessage;
+        if (msg.isDeleted) return;
+        if (!isMessageOlderThanOneWeek(msg)) return;
+        const alreadyMatches =
+          Boolean(msg.allowAfterOneWeekForCustomer) === allowBoth &&
+          Boolean(msg.allowAfterOneWeekForSubAdmin) === allowBoth;
+        if (alreadyMatches) return;
+
+        updatedCount += 1;
+        touchedConvIds.add(convId);
+        updates.push(
+          setDoc(
+            doc(db, 'messages', d.id),
+            {
+              allowAfterOneWeekForCustomer: allowBoth,
+              allowAfterOneWeekForSubAdmin: allowBoth
+            },
+            { merge: true }
+          )
+        );
+      });
+
+      if (updates.length > 0) {
+        await Promise.all(updates);
+      }
+    }
+
+    await Promise.all(Array.from(touchedConvIds).map(refreshConversationPreviewsForRoles));
+    return updatedCount;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'messages');
+  }
+}
+
 export async function deleteMessage(messageId: string, deletedBy: string): Promise<void> {
   const path = `messages/${messageId}`;
   try {
@@ -2251,18 +2398,26 @@ export async function deleteMessage(messageId: string, deletedBy: string): Promi
         const q = query(collection(db, 'messages'), where('conversationId', '==', convId));
         const remSnap = await getDocs(q);
         if (!remSnap.empty) {
-          const remMsgs = remSnap.docs.map(d => d.data() as ChatMessage).filter(m => !m.isDeleted);
+          const remMsgs = remSnap.docs.map(d => ({ ...d.data(), id: d.id } as ChatMessage)).filter(m => !m.isDeleted);
           if (remMsgs.length > 0) {
             remMsgs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-            const latest = remMsgs[0];
+            const customerVisible = remMsgs.filter(isMessageVisibleToCustomer);
+            const latestCustomer = customerVisible[0];
             const subAdminVisible = remMsgs.filter(isMessageVisibleToSubAdmin);
             const latestSub = subAdminVisible[0];
             await updateDoc(doc(db, 'conversations', convId), {
-              lastMessage: latest.customerDisplayText || latest.text || '',
+              lastMessage: latestCustomer
+                ? (
+                    (latestCustomer.showOriginalToCustomer
+                      ? latestCustomer.originalText || latestCustomer.text
+                      : latestCustomer.customerDisplayText || latestCustomer.text) ||
+                    (latestCustomer.attachmentType ? `[${latestCustomer.attachmentType.toUpperCase()}]` : '')
+                  )
+                : '',
               subAdminLastMessage: latestSub
                 ? (latestSub.originalText || latestSub.text || (latestSub.attachmentType ? `[${latestSub.attachmentType.toUpperCase()}]` : ''))
                 : '',
-              lastMessageTime: latest.createdAt || new Date().toISOString(),
+              lastMessageTime: latestCustomer?.createdAt || remMsgs[0].createdAt || new Date().toISOString(),
               updatedAt: new Date().toISOString()
             });
           } else {
