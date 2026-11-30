@@ -14,6 +14,7 @@ import { AuthModal } from './pages/AuthModal';
 import { TrackingSection } from './components/TrackingSection';
 import { X, ShieldAlert, Truck } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { CustomerScreenshotGuard } from './components/CustomerScreenshotGuard';
 import { startAutoRefreshOnDeploy } from './utils/autoRefresh';
 
 const AppContent: React.FC = () => {
@@ -247,6 +248,11 @@ const AppContent: React.FC = () => {
 
   return (
     <div className={`min-h-screen flex flex-col ${isDashboardView ? 'bg-slate-900' : 'bg-slate-50'} text-gray-900 font-sans selection:bg-blue-600 selection:text-white`}>
+      {/* Anti-screenshot & screen-capture privacy shield strictly for logged-in customers */}
+      {isCustomer && userProfile && (
+        <CustomerScreenshotGuard userProfile={userProfile} />
+      )}
+
       {/* Public Header: hidden inside user dashboard and when user is logged in */}
       {showPublicNavbar && (
         <Navbar

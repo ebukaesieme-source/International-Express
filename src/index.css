@@ -41,3 +41,42 @@
 .animate-fadeIn {
   animation: fadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
+
+/* Logged-in Customer anti-screenshot, anti-copy & anti-print protection */
+body[data-customer-protected="true"] {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+body[data-customer-protected="true"] input,
+body[data-customer-protected="true"] textarea,
+body[data-customer-protected="true"] select,
+body[data-customer-protected="true"] [contenteditable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+body[data-customer-protected="true"] img {
+  -webkit-user-drag: none;
+  pointer-events: auto;
+}
+
+@media print {
+  body[data-customer-protected="true"] * {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  body[data-customer-protected="true"]::before {
+    content: "Screen capture and printing are disabled for this customer account.";
+    display: block !important;
+    visibility: visible !important;
+    padding: 48px;
+    text-align: center;
+    font-size: 16px;
+    font-weight: 700;
+    color: #0f172a;
+  }
+}
