@@ -47,7 +47,6 @@ body[data-customer-protected="true"] {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
-  -webkit-tap-highlight-color: transparent;
 }
 
 body[data-customer-protected="true"] input,
@@ -61,29 +60,7 @@ body[data-customer-protected="true"] [contenteditable="true"] {
 
 body[data-customer-protected="true"] img {
   -webkit-user-drag: none;
-  -webkit-touch-callout: none;
   pointer-events: auto;
-}
-
-/* Synchronous 0ms privacy curtain (hides main content immediately before React re-renders) */
-[data-customer-shield-overlay="true"] {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-}
-
-body[data-customer-blackout="true"] [data-customer-shield-overlay="true"] {
-  opacity: 1 !important;
-  visibility: visible !important;
-  pointer-events: auto !important;
-}
-
-body[data-customer-blackout="true"] main,
-body[data-customer-blackout="true"] nav,
-body[data-customer-blackout="true"] footer {
-  filter: blur(28px) brightness(0) !important;
-  opacity: 0 !important;
-  visibility: hidden !important;
 }
 
 @media print {
