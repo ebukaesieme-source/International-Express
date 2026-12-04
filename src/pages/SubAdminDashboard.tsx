@@ -69,7 +69,8 @@ import {
   getStatusTitle,
   addItemizedFee,
   updateItemizedFee,
-  deleteItemizedFee
+  deleteItemizedFee,
+  getCustomerPresenceStatus
 } from '../services/cargoService';
 import { ChatComponent } from '../components/ChatComponent';
 import { isUsaOnlyRestrictedAccount } from '../utils/geoAccess';
@@ -97,6 +98,7 @@ export const SubAdminDashboard: React.FC = () => {
 
   // Real-time Collections
   const [customers, setCustomers] = useState<UserProfile[]>([]);
+  const [presenceTick, setPresenceTick] = useState(0);
   const [shipments, setShipments] = useState<Shipment[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
@@ -198,6 +200,10 @@ export const SubAdminDashboard: React.FC = () => {
   // Pre-generate tracking code on mount
   useEffect(() => {
     setDeliveryTrackingNumber(generateNewTrackingCode());
+    const presenceInterval = window.setInterval(() => {
+      setPresenceTick((t) => t + 1);
+    }, 30_000);
+    return () => window.clearInterval(presenceInterval);
   }, []);
 
   // Set up real-time subscriptions for Sub-Admin
@@ -647,22 +653,10 @@ export const SubAdminDashboard: React.FC = () => {
     }
   };
 
-  // Customer presence helper (calculates Active Online or exact hours offline)
-  const getCustomerPresence = (cust: UserProfile) => {
-    if (cust.isOnline) {
-      if (!cust.lastSeen) return { isOnline: true, text: 'Active Online' };
-      const diffMs = Date.now() - new Date(cust.lastSeen).getTime();
-      if (diffMs < 5 * 60 * 1000) return { isOnline: true, text: 'Active Online' };
-    }
-    if (!cust.lastSeen) return { isOnline: false, text: 'Offline for 3 hours' };
-    const diffMs = Date.now() - new Date(cust.lastSeen).getTime();
-    const minutes = Math.floor(diffMs / (60 * 1000));
-    const hours = Math.floor(minutes / 60);
-    const days = Math.floor(hours / 24);
-    if (minutes < 2) return { isOnline: false, text: 'Offline just now' };
-    if (minutes < 60) return { isOnline: false, text: `Offline for ${minutes} min` };
-    if (hours < 24) return { isOnline: false, text: `Offline for ${hours} ${hours === 1 ? 'hour' : 'hours'}` };
-    return { isOnline: false, text: `Offline for ${days} ${days === 1 ? 'day' : 'days'}` };
+  // Customer presence helper (live Active Online / Offline status for admins only)
+  const getCustomerPresence = (cust: UserProfile | null | undefined) => {
+    void presenceTick;
+    return getCustomerPresenceStatus(cust);
   };
 
   // Filtered lists
@@ -1549,7 +1543,7 @@ export const SubAdminDashboard: React.FC = () => {
                                     );
                                   })() : (
                                     <span className="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
-                                      Offline for 3 hours
+                                      Offline
                                     </span>
                                   )}
 

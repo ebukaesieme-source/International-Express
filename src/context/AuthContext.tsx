@@ -792,6 +792,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isLoggingOutRef.current) return;
     isLoggingOutRef.current = true;
     const uidToOffline = userProfileRef.current?.uid || currentUserRef.current?.uid;
+    const emailToOffline = userProfileRef.current?.email || currentUserRef.current?.email || undefined;
+    const roleToOffline = userProfileRef.current?.role;
 
     // Immediately clear session state and storage so logout never blocks on network calls
     lastActivityMemoryRef.current = 0;
@@ -811,8 +813,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           console.warn(e);
         })
       ];
-      if (uidToOffline) {
-        cleanupTasks.push(updateUserPresence(uidToOffline, false).catch(() => {}));
+      if (uidToOffline && roleToOffline === 'customer') {
+        cleanupTasks.push(updateUserPresence(uidToOffline, false, emailToOffline).catch(() => {}));
       }
       await Promise.race([
         Promise.allSettled(cleanupTasks),
@@ -828,29 +830,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     logoutRef.current = logout;
   }, [logout]);
 
-  // User online presence heartbeat & unload listener
+  // Real-time online presence tracking strictly for logged-in customers (visible ONLY to admins)
   useEffect(() => {
-    if (!userProfile?.uid) return;
+    if (!userProfile?.uid || userProfile.role !== 'customer') return;
     const uid = userProfile.uid;
+    const email = userProfile.email;
 
-    // Immediately mark online
-    updateUserPresence(uid, true).catch(() => {});
+    // Immediately mark customer online
+    updateUserPresence(uid, true, email).catch(() => {});
 
-    // Periodic heartbeat every 60s
+    // Periodic heartbeat every 30s while active
     const heartbeat = setInterval(() => {
-      updateUserPresence(uid, true).catch(() => {});
-    }, 60000);
+      if (!document.hidden) {
+        updateUserPresence(uid, true, email).catch(() => {});
+      }
+    }, 30_000);
 
-    const handleBeforeUnload = () => {
-      updateUserPresence(uid, false).catch(() => {});
+    const handleVisibilityChange = () => {
+      updateUserPresence(uid, !document.hidden, email).catch(() => {});
     };
-    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    const handleOfflineExit = () => {
+      updateUserPresence(uid, false, email).catch(() => {});
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handleOfflineExit);
+    window.addEventListener('beforeunload', handleOfflineExit);
 
     return () => {
       clearInterval(heartbeat);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handleOfflineExit);
+      window.removeEventListener('beforeunload', handleOfflineExit);
+      updateUserPresence(uid, false, email).catch(() => {});
     };
-  }, [userProfile?.uid]);
+  }, [userProfile?.uid, userProfile?.role, userProfile?.email]);
 
   // Real-time enforcement of admin rules (suspension, USA-only login, role/assignment/profile updates) across all devices
   useEffect(() => {

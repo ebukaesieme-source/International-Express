@@ -41,7 +41,8 @@ import {
   subscribeToSystemSettings,
   updateSystemSettings,
   addAuditLog,
-  subscribeToUserProfile,
+  subscribeToCustomerPresence,
+  getCustomerPresenceStatus,
   markConversationRead,
   isMessageOlderThanOneWeek,
   updateMessageOneWeekAccess,
@@ -169,18 +170,22 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
       markConversationRead(cid, currentUserProfile.role).catch(() => {});
     });
 
-    // Subscribe to customer presence updates (with proper cleanup for fallback listener)
+    // Subscribe to live customer presence ONLY when viewer is an Admin (Super Admin or Sub Admin)
+    const isAdminViewer =
+      currentUserProfile.role === 'super_admin' || currentUserProfile.role === 'sub_admin';
     const targetCustId = conversation.customerId || (conversation.id ? conversation.id.replace('conv_', '') : '');
-    let unsubFallbackPresence: (() => void) | null = null;
-    const unsubPresence = subscribeToUserProfile(targetCustId, (profile) => {
-      if (profile) {
-        setCustomerPresenceProfile(profile);
-      } else if (conversation.customerName?.toLowerCase().includes('debbie') && !unsubFallbackPresence) {
-        unsubFallbackPresence = subscribeToUserProfile('debbieyates', (debProfile) => {
-          if (debProfile) setCustomerPresenceProfile(debProfile);
-        });
-      }
-    });
+    let unsubPresence: () => void = () => {};
+    if (isAdminViewer) {
+      unsubPresence = subscribeToCustomerPresence(
+        targetCustId,
+        conversation.customerEmail,
+        (profile) => {
+          setCustomerPresenceProfile(profile);
+        }
+      );
+    } else {
+      setCustomerPresenceProfile(null);
+    }
 
     const unsubscribe = subscribeToMessagesForConversations(
       idsToSubscribe,
@@ -195,13 +200,11 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
       unsubSettings();
       unsubscribe();
       unsubPresence();
-      if (unsubFallbackPresence) {
-        unsubFallbackPresence();
-      }
     };
   }, [
     conversation.id,
     conversation.customerId,
+    conversation.customerEmail,
     conversation.customerName,
     currentUserProfile.role,
     currentUserProfile.uid,
@@ -643,38 +646,10 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
     return { total, restoredAny, hiddenAny };
   }, [messages, isSuperAdmin, expiryTick]);
 
-  // Customer presence helper (calculates Active Online or how many hours offline)
+  // Admin-only customer presence helper (re-evaluated live with expiryTick)
   const getCustomerPresenceInfo = () => {
-    const isOnline = customerPresenceProfile?.isOnline;
-    const lastSeen = customerPresenceProfile?.lastSeen;
-
-    if (isOnline) {
-      if (!lastSeen) return { isOnline: true, text: 'Active Online', subtext: 'Online now' };
-      const diffMs = Date.now() - new Date(lastSeen).getTime();
-      if (diffMs < 5 * 60 * 1000) {
-        return { isOnline: true, text: 'Active Online', subtext: 'Online now' };
-      }
-    }
-
-    if (!lastSeen) {
-      return { isOnline: false, text: 'Offline for 3 hours', subtext: 'Last online: 3 hours ago' };
-    }
-
-    const diffMs = Date.now() - new Date(lastSeen).getTime();
-    const minutes = Math.floor(diffMs / (60 * 1000));
-    const hours = Math.floor(minutes / 60);
-    const days = Math.floor(hours / 24);
-
-    if (minutes < 2) {
-      return { isOnline: false, text: 'Offline just now', subtext: 'Last seen just now' };
-    }
-    if (minutes < 60) {
-      return { isOnline: false, text: `Offline for ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`, subtext: `Last active ${minutes}m ago` };
-    }
-    if (hours < 24) {
-      return { isOnline: false, text: `Offline for ${hours} ${hours === 1 ? 'hour' : 'hours'}`, subtext: `Last active ${hours}h ago` };
-    }
-    return { isOnline: false, text: `Offline for ${days} ${days === 1 ? 'day' : 'days'}`, subtext: `Last active ${days}d ago` };
+    void expiryTick;
+    return getCustomerPresenceStatus(customerPresenceProfile);
   };
 
   // User requested: "super admin can edit sub admin message to customer, but sub admin will still see his old message, only the customer will see the new message"
@@ -713,8 +688,8 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                 {isCustomer ? 'Official Support Desk' : 'Verified Consignee'}
               </span>
 
-              {/* Customer Online / Offline Status Badge matching image_23e32618.png */}
-              {!isCustomer ? (() => {
+              {/* Customer Online / Offline Status Badge — strictly visible to Admins (Super Admin & Sub Admin) ONLY */}
+              {(isSuperAdmin || isSubAdmin) && (() => {
                 const presence = getCustomerPresenceInfo();
                 return (
                   <span
@@ -734,12 +709,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                     <span>{presence.text}</span>
                   </span>
                 );
-              })() : (
-                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full flex items-center space-x-1 shrink-0 border bg-emerald-500/20 text-emerald-300 border-emerald-500/40">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span>Active Online • Support Desk</span>
-                </span>
-              )}
+              })()}
 
               {/* Signs of Number of Messages Badge */}
               <span className="text-[10px] font-mono font-black px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-400/30 flex items-center space-x-1 shrink-0">

@@ -153,17 +153,91 @@ export async function updateUserPassword(uid: string, newPassword: string, email
   }
 }
 
-export async function updateUserPresence(uid: string, isOnline: boolean): Promise<void> {
+export const CUSTOMER_ONLINE_STALE_MS = 2 * 60 * 1000;
+
+export function getCustomerPresenceStatus(
+  profile: Pick<UserProfile, 'isOnline' | 'lastSeen'> | null | undefined
+): { isOnline: boolean; text: string; subtext: string } {
+  const isOnlineFlag = profile?.isOnline === true;
+  const lastSeen = profile?.lastSeen;
+
+  if (isOnlineFlag) {
+    if (!lastSeen) {
+      return { isOnline: true, text: 'Active Online', subtext: 'Online now' };
+    }
+    const diffMs = Date.now() - new Date(lastSeen).getTime();
+    if (Number.isFinite(diffMs) && diffMs < CUSTOMER_ONLINE_STALE_MS) {
+      return { isOnline: true, text: 'Active Online', subtext: 'Online now' };
+    }
+  }
+
+  if (!lastSeen) {
+    return { isOnline: false, text: 'Offline', subtext: 'Offline' };
+  }
+
+  const diffMs = Math.max(0, Date.now() - new Date(lastSeen).getTime());
+  if (!Number.isFinite(diffMs)) {
+    return { isOnline: false, text: 'Offline', subtext: 'Offline' };
+  }
+
+  const minutes = Math.floor(diffMs / (60 * 1000));
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+
+  if (minutes < 2) {
+    return { isOnline: false, text: 'Offline just now', subtext: 'Last seen just now' };
+  }
+  if (minutes < 60) {
+    return {
+      isOnline: false,
+      text: `Offline ${minutes}m ago`,
+      subtext: `Last active ${minutes}m ago`
+    };
+  }
+  if (hours < 24) {
+    return {
+      isOnline: false,
+      text: `Offline ${hours} ${hours === 1 ? 'hr' : 'hrs'} ago`,
+      subtext: `Last active ${hours}h ago`
+    };
+  }
+  return {
+    isOnline: false,
+    text: `Offline ${days} ${days === 1 ? 'day' : 'days'} ago`,
+    subtext: `Last active ${days}d ago`
+  };
+}
+
+export async function updateUserPresence(
+  uid: string,
+  isOnline: boolean,
+  email?: string
+): Promise<void> {
   if (!uid) return;
   const now = new Date().toISOString();
+  const payload = {
+    isOnline,
+    lastSeen: now,
+    updatedAt: now
+  };
   try {
     // IMPORTANT: Never call setDoc here! If the account was deleted, updateDoc safely fails
     // instead of resurrecting a deleted user document in Firestore.
-    await updateDoc(doc(db, 'users', uid), {
-      isOnline,
-      lastSeen: now,
-      updatedAt: now
-    });
+    await updateDoc(doc(db, 'users', uid), payload).catch(() => {});
+
+    // Keep any matching customer profile doc with the same email in sync (legacy UID vs Auth UID)
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (cleanEmail) {
+      const q = query(collection(db, 'users'), where('email', '==', cleanEmail));
+      const snap = await getDocs(q).catch(() => null);
+      if (snap && !snap.empty) {
+        await Promise.all(
+          snap.docs
+            .filter(d => d.id !== uid)
+            .map(d => updateDoc(doc(db, 'users', d.id), payload).catch(() => {}))
+        );
+      }
+    }
   } catch {
     // Ignore when user document does not exist (e.g. deleted account)
   }
@@ -178,7 +252,7 @@ export function subscribeToUserProfile(uid: string, callback: (profile: UserProf
     doc(db, 'users', uid),
     (snap) => {
       if (snap.exists()) {
-        callback(snap.data() as UserProfile);
+        callback({ ...(snap.data() as UserProfile), uid: (snap.data() as UserProfile).uid || snap.id });
       } else {
         callback(null);
       }
@@ -187,6 +261,100 @@ export function subscribeToUserProfile(uid: string, callback: (profile: UserProf
       console.warn('subscribeToUserProfile notice:', err);
     }
   );
+}
+
+/**
+ * Admin-only real-time customer presence listener.
+ * Watches both customerId and matching customerEmail docs so admins always see accurate
+ * live Online/Offline status even across legacy and Firebase Auth UIDs.
+ */
+export function subscribeToCustomerPresence(
+  customerId: string,
+  customerEmail: string | undefined,
+  callback: (profile: UserProfile | null) => void
+) {
+  const cleanEmail = (customerEmail || '').trim().toLowerCase();
+  const profilesByDocId = new Map<string, UserProfile>();
+
+  const emitBest = () => {
+    const all = Array.from(profilesByDocId.values());
+    if (all.length === 0) {
+      callback(null);
+      return;
+    }
+    // Prefer any doc currently online with the freshest lastSeen timestamp
+    all.sort((a, b) => {
+      const aOnline = getCustomerPresenceStatus(a).isOnline ? 1 : 0;
+      const bOnline = getCustomerPresenceStatus(b).isOnline ? 1 : 0;
+      if (aOnline !== bOnline) return bOnline - aOnline;
+      const tA = new Date(a.lastSeen || a.updatedAt || 0).getTime() || 0;
+      const tB = new Date(b.lastSeen || b.updatedAt || 0).getTime() || 0;
+      return tB - tA;
+    });
+    callback(all[0]);
+  };
+
+  const unsubs: Array<() => void> = [];
+
+  if (customerId) {
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', customerId),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as UserProfile;
+            profilesByDocId.set(snap.id, { ...data, uid: data.uid || snap.id });
+          } else {
+            profilesByDocId.delete(customerId);
+          }
+          emitBest();
+        },
+        (err) => console.warn('subscribeToCustomerPresence doc notice:', err)
+      )
+    );
+  }
+
+  if (cleanEmail) {
+    const emailQuery = query(collection(db, 'users'), where('email', '==', cleanEmail));
+    unsubs.push(
+      onSnapshot(
+        emailQuery,
+        (snap) => {
+          // Track current email-matched docs
+          const activeEmailIds = new Set<string>();
+          snap.docs.forEach((d) => {
+            const data = d.data() as UserProfile;
+            if (data.role === 'customer') {
+              activeEmailIds.add(d.id);
+              profilesByDocId.set(d.id, { ...data, uid: data.uid || d.id });
+            }
+          });
+          Array.from(profilesByDocId.keys()).forEach((id) => {
+            if (id !== customerId && !activeEmailIds.has(id)) {
+              profilesByDocId.delete(id);
+            }
+          });
+          emitBest();
+        },
+        (err) => console.warn('subscribeToCustomerPresence email notice:', err)
+      )
+    );
+  }
+
+  if (unsubs.length === 0) {
+    callback(null);
+    return () => {};
+  }
+
+  return () => {
+    unsubs.forEach((u) => {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    });
+  };
 }
 
 
