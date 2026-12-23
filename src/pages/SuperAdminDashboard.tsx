@@ -1027,15 +1027,39 @@ export const SuperAdminDashboard: React.FC = () => {
     }
   };
 
-  // Customer Messages to Sub-Admin Auto-Delivery Toggle (stays AUTO ON until manually turned OFF)
+  const handleApproveAllCustomerMessages = async () => {
+    const pendingCustomerMsgs = pendingMessages.filter(m => m.senderRole === 'customer');
+    if (pendingCustomerMsgs.length === 0) return;
+    try {
+      for (const msg of pendingCustomerMsgs) {
+        const summaryText =
+          msg.text ||
+          (msg.attachmentType ? `[${msg.attachmentType.toUpperCase()}] ${msg.attachmentName || 'Attachment'}` : 'Attachment');
+        await moderateMessage(msg.id, 'approved', msg.conversationId, summaryText);
+      }
+      await addAuditLog(
+        'customer_messages_bulk_approved',
+        userProfile?.fullName || 'Super Admin',
+        'super_admin',
+        `Super Admin approved ${pendingCustomerMsgs.length} customer message(s) for delivery to Sub-Admin.`
+      );
+      showToast(`Approved and delivered ${pendingCustomerMsgs.length} customer message(s) to Sub-Admin.`);
+    } catch (err) {
+      console.error(err);
+      showToast('Failed to approve all customer messages.', 'error');
+    }
+  };
+
+  // Customer Messages to Sub-Admin Delivery Toggle
+  // Permanently requires Super Admin approval by default until Super Admin permanently turns Immediate Delivery ON
   const handleToggleModeration = async () => {
-    const currentlyAutoOn = settings ? settings.customerMessagesToSubAdminAutoOn !== false : true;
-    const nextAutoOn = !currentlyAutoOn;
-    const nextModeration = !nextAutoOn;
+    const currentlyImmediateOn = settings?.customerMessagesToSubAdminAutoOn === true;
+    const nextImmediateOn = !currentlyImmediateOn;
+    const nextModeration = !nextImmediateOn;
     try {
       await updateSystemSettings(
         {
-          customerMessagesToSubAdminAutoOn: nextAutoOn,
+          customerMessagesToSubAdminAutoOn: nextImmediateOn,
           messageModeration: nextModeration
         },
         userProfile?.fullName || 'Super Admin'
@@ -1044,23 +1068,23 @@ export const SuperAdminDashboard: React.FC = () => {
         'moderation_setting_changed',
         userProfile?.fullName || 'Super Admin',
         'super_admin',
-        `Super Admin manually switched Customer Messages to Sub-Admin ${nextAutoOn ? 'AUTO ON' : 'OFF (Manual Approval)'}`
+        `Super Admin permanently switched Customer Messages to Sub-Admin: ${nextImmediateOn ? 'IMMEDIATE ON' : 'SUPER ADMIN APPROVAL REQUIRED'}`
       );
       if (settings) {
         setSettings({
           ...settings,
           messageModeration: nextModeration,
-          customerMessagesToSubAdminAutoOn: nextAutoOn
+          customerMessagesToSubAdminAutoOn: nextImmediateOn
         });
       }
       showToast(
-        nextAutoOn
-          ? 'Customer messages to Sub-Admin: AUTO ON (Sub-Admins see customer messages automatically).'
-          : 'Customer messages to Sub-Admin turned OFF (messages now wait for Super Admin approval).'
+        nextImmediateOn
+          ? 'Turned PERMANENTLY ON — Sub-Admins now receive all customer messages immediately.'
+          : 'Turned OFF — All customer messages permanently wait for Super Admin approval before Sub-Admins receive them.'
       );
     } catch (err) {
       console.error(err);
-      showToast('Failed to update customer message auto-delivery setting.', 'error');
+      showToast('Failed to update customer message delivery setting.', 'error');
     }
   };
 
@@ -1220,26 +1244,26 @@ export const SuperAdminDashboard: React.FC = () => {
             <span className="sm:hidden">Edit</span>
           </button>
 
-          {/* Function 2: Customer Messages to Sub-Admin Auto-Delivery Quick Button */}
+          {/* Function 2: Customer Messages to Sub-Admin Immediate Delivery Quick Button */}
           <button
             onClick={handleToggleModeration}
             className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 border transition-colors cursor-pointer ${
-              settings?.customerMessagesToSubAdminAutoOn !== false
+              settings?.customerMessagesToSubAdminAutoOn === true
                 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
                 : 'bg-amber-500/20 text-amber-300 border-amber-500/40 hover:bg-amber-500/30'
             }`}
             title={
-              settings?.customerMessagesToSubAdminAutoOn !== false
-                ? 'Customer messages to Sub-Admin are AUTO ON. Click to manually turn OFF.'
-                : 'Customer messages to Sub-Admin are manually OFF. Click to turn AUTO ON.'
+              settings?.customerMessagesToSubAdminAutoOn === true
+                ? 'Customer messages go to Sub-Admin immediately (PERMANENTLY ON). Click to switch back to Super Admin approval.'
+                : 'All customer messages permanently require Super Admin approval. Click to permanently turn ON immediate delivery to Sub-Admin.'
             }
           >
             <Sliders className="w-3.5 h-3.5" />
             <span className="hidden md:inline">
-              Sub-Admin Auto: {settings?.customerMessagesToSubAdminAutoOn !== false ? 'ON' : 'OFF'}
+              Sub-Admin Instant: {settings?.customerMessagesToSubAdminAutoOn === true ? 'ON' : 'OFF'}
             </span>
             <span className="md:hidden">
-              {settings?.customerMessagesToSubAdminAutoOn !== false ? 'Auto ON' : 'Auto OFF'}
+              {settings?.customerMessagesToSubAdminAutoOn === true ? 'Instant ON' : 'Approval ON'}
             </span>
           </button>
 
@@ -1682,9 +1706,9 @@ export const SuperAdminDashboard: React.FC = () => {
                     <h3 className="font-extrabold text-base">Message Approval &amp; Moderation Control</h3>
                     <p className="text-xs text-gray-300 mt-0.5">
                       Every <strong className="text-amber-300">Sub-Admin → Customer</strong> message requires Super Admin approval before the customer can receive it.
-                      {' '}Customer → Sub-Admin text is{' '}
-                      <strong className={settings?.customerMessagesToSubAdminAutoOn !== false ? 'text-emerald-400' : 'text-amber-400'}>
-                        {settings?.customerMessagesToSubAdminAutoOn !== false ? 'AUTO ON' : 'MANUALLY OFF'}
+                      {' '}All <strong className="text-amber-300">Customer → Sub-Admin</strong> messages are{' '}
+                      <strong className={settings?.customerMessagesToSubAdminAutoOn === true ? 'text-emerald-400' : 'text-amber-400'}>
+                        {settings?.customerMessagesToSubAdminAutoOn === true ? 'IMMEDIATE TO SUB-ADMIN (ON)' : 'SUPER ADMIN APPROVAL ONLY'}
                       </strong>
                       . <strong className="text-white">{pendingMessages.length}</strong> message(s) awaiting Super Admin approval.
                     </p>
@@ -1695,12 +1719,14 @@ export const SuperAdminDashboard: React.FC = () => {
                   <button
                     onClick={handleToggleModeration}
                     className={`px-4 py-2 font-bold text-xs rounded-xl transition-all cursor-pointer ${
-                      settings?.customerMessagesToSubAdminAutoOn !== false
-                        ? 'bg-amber-500 hover:bg-amber-400 text-gray-950'
-                        : 'bg-emerald-500 hover:bg-emerald-400 text-gray-950'
+                      settings?.customerMessagesToSubAdminAutoOn === true
+                        ? 'bg-emerald-500 hover:bg-emerald-400 text-gray-950'
+                        : 'bg-amber-500 hover:bg-amber-400 text-gray-950'
                     }`}
                   >
-                    {settings?.customerMessagesToSubAdminAutoOn !== false ? 'Customer Auto: ON' : 'Customer Auto: OFF'}
+                    {settings?.customerMessagesToSubAdminAutoOn === true
+                      ? 'Sub-Admin Immediate: ON'
+                      : 'Turn Immediate Sub-Admin ON'}
                   </button>
                   {pendingMessages.length > 0 && (
                     <button
@@ -3115,10 +3141,22 @@ export const SuperAdminDashboard: React.FC = () => {
                     <span>Message Approval &amp; Access Queue</span>
                   </h2>
                   <p className="text-xs text-gray-500">
-                    Every message a Sub-Admin sends to a Customer waits here for Super Admin approval before the customer can receive it, along with held customer photos and receipts.
+                    All customer messages permanently wait here for Super Admin approval before Sub-Admins receive them (until you turn Immediate Sub-Admin Delivery ON), alongside all Sub-Admin messages awaiting delivery to customers.
                   </p>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
+                  {pendingMessages.filter(m => m.senderRole === 'customer').length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleApproveAllCustomerMessages}
+                      className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-xs transition-colors flex items-center space-x-1.5 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>
+                        Approve All Customer Messages ({pendingMessages.filter(m => m.senderRole === 'customer').length})
+                      </span>
+                    </button>
+                  )}
                   {pendingMessages.filter(m => m.senderRole === 'sub_admin').length > 1 && (
                     <button
                       type="button"
@@ -3144,7 +3182,7 @@ export const SuperAdminDashboard: React.FC = () => {
                   </div>
                   <h4 className="font-bold text-sm text-gray-800">Queue is Clear</h4>
                   <p className="text-xs text-gray-500">
-                    No Sub-Admin messages or customer photos/receipts are currently waiting for Super Admin approval.
+                    No customer or Sub-Admin messages are currently waiting for Super Admin approval.
                   </p>
                 </div>
               ) : (
@@ -3996,23 +4034,27 @@ export const SuperAdminDashboard: React.FC = () => {
               </div>
 
               <div className="space-y-6 max-w-2xl">
-                {/* Customer-to-Sub-Admin Auto-Delivery Switch */}
+                {/* Customer-to-Sub-Admin Permanent Approval / Immediate Delivery Switch */}
                 <div className="p-4 sm:p-5 bg-slate-50 border border-gray-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
-                    <h4 className="font-bold text-sm text-gray-900">Customer Messages to Sub-Admin (Auto ON)</h4>
+                    <h4 className="font-bold text-sm text-gray-900">
+                      Customer Messages to Sub-Admin (Immediate Delivery)
+                    </h4>
                     <p className="text-xs text-gray-500 mt-0.5">
-                      Stays AUTO ON so Sub-Admins see customer messages automatically until Super Admin manually turns it OFF. Customer photos & receipts always wait for Super Admin access.
+                      By default, all customer messages permanently require Super Admin approval before Sub-Admins receive them. Turn this ON to permanently deliver all customer messages to Sub-Admins immediately.
                     </p>
                   </div>
                   <button
                     onClick={handleToggleModeration}
                     className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 self-start sm:self-auto ${
-                      settings?.customerMessagesToSubAdminAutoOn !== false
+                      settings?.customerMessagesToSubAdminAutoOn === true
                         ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-md'
                         : 'bg-amber-600 hover:bg-amber-700 text-white shadow-md'
                     }`}
                   >
-                    {settings?.customerMessagesToSubAdminAutoOn !== false ? 'AUTO ON' : 'OFF (Manual)'}
+                    {settings?.customerMessagesToSubAdminAutoOn === true
+                      ? 'ON (Immediate to Sub-Admin)'
+                      : 'OFF (Super Admin Approval)'}
                   </button>
                 </div>
 

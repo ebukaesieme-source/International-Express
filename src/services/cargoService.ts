@@ -1706,13 +1706,12 @@ export async function sendMessage(msg: Omit<ChatMessage, 'id' | 'createdAt'>): P
     const now = new Date().toISOString();
     const isCustomer = msg.senderRole === 'customer';
     const isSubAdmin = msg.senderRole === 'sub_admin';
-    const hasAttachment = Boolean(msg.attachmentUrl || msg.attachmentType);
 
-    // Rule 1: Whenever a customer sends a photo, image, video, document, or receipt,
-    // ALWAYS hold it for Super Admin access approval before it arrives at Sub Admin dashboard.
-    // Rule 2: All customer text messages stay AUTO ON for Sub Admin to see until Super Admin
-    // manually turns Customer Messages to Sub Admin OFF in system settings.
-    // Rule 3: ANY message (text or attachment) sent by a Sub Admin to a Customer MUST ALWAYS
+    // Rule 1: ALL customer messages (text, photos, videos, documents, receipts) permanently require
+    // Super Admin approval before Sub-Admin can see/receive them — UNTIL Super Admin explicitly turns
+    // "Customer Messages to Sub-Admin (Immediate Delivery)" ON, at which point Sub-Admin receives all
+    // customer messages immediately (persisted permanently until Super Admin turns it back OFF).
+    // Rule 2: ANY message (text or attachment) sent by a Sub Admin to a Customer MUST ALWAYS
     // wait for Super Admin approval before the Customer can receive it.
     let normalizedMsg: Omit<ChatMessage, 'id' | 'createdAt'> = msg;
     if (isSubAdmin) {
@@ -1723,26 +1722,19 @@ export async function sendMessage(msg: Omit<ChatMessage, 'id' | 'createdAt'>): P
         isDirectToCustomer: false,
         moderationStatus: 'pending_moderation'
       };
-    } else if (isCustomer && hasAttachment) {
-      normalizedMsg = {
-        ...msg,
-        sharedWithSubAdmin: false,
-        hiddenFromSubAdmin: true,
-        moderationStatus: 'pending_moderation'
-      };
     } else if (isCustomer) {
-      let autoOnForSubAdmin = true;
+      let immediateToSubAdmin = false;
       try {
         const liveSettings = await getSystemSettings();
-        autoOnForSubAdmin = liveSettings.customerMessagesToSubAdminAutoOn !== false;
+        immediateToSubAdmin = liveSettings.customerMessagesToSubAdminAutoOn === true;
       } catch {
-        autoOnForSubAdmin = msg.sharedWithSubAdmin !== false;
+        immediateToSubAdmin = false;
       }
       normalizedMsg = {
         ...msg,
-        sharedWithSubAdmin: autoOnForSubAdmin,
-        hiddenFromSubAdmin: !autoOnForSubAdmin,
-        moderationStatus: autoOnForSubAdmin ? 'approved' : 'pending_moderation'
+        sharedWithSubAdmin: immediateToSubAdmin,
+        hiddenFromSubAdmin: !immediateToSubAdmin,
+        moderationStatus: immediateToSubAdmin ? 'approved' : 'pending_moderation'
       };
     }
 
@@ -2055,12 +2047,13 @@ export async function moderateMessage(
       return;
     }
 
-    // Customer -> Sub-Admin access flow (existing behavior preserved)
+    // Customer -> Sub-Admin approval flow
     await updateDoc(msgRef, {
       moderationStatus: status,
       sharedWithSubAdmin: isApproved,
       hiddenFromSubAdmin: !isApproved,
-      rejectionReason: reason || ''
+      rejectionReason: reason || '',
+      ...(isApproved ? { approvedAt: now } : {})
     });
 
     if (targetConvId) {
@@ -2072,9 +2065,9 @@ export async function moderateMessage(
         const q = query(collection(db, 'messages'), where('conversationId', '==', targetConvId));
         const remSnap = await getDocs(q);
         const visibleMsgs = remSnap.docs
-          .map(d => ({ id: d.id, ...d.data() } as ChatMessage))
+          .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
           .filter(isMessageVisibleToSubAdmin)
-          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          .sort((a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0));
 
         const latestSub = visibleMsgs[0];
         const subPreview = latestSub
@@ -2082,17 +2075,18 @@ export async function moderateMessage(
           : '';
 
         const convUpdate: Record<string, any> = {
+          id: targetConvId,
           subAdminLastMessage: subPreview,
           updatedAt: now
         };
 
         if (isApproved) {
-          convUpdate.lastMessage = messageText || subPreview || 'Photo / receipt approved';
+          convUpdate.lastMessage = messageText || subPreview || 'Message approved';
           convUpdate.lastMessageTime = now;
           convUpdate.unreadAdminCount = curUnreadAdmin + 1;
         }
 
-        await updateDoc(convRef, convUpdate);
+        await setDoc(convRef, convUpdate, { merge: true });
       } catch (e) {
         console.warn('Notice updating conversation on moderation:', e);
       }
@@ -2647,12 +2641,12 @@ export async function deleteMessage(messageId: string, deletedBy: string): Promi
 
 /* ---------------- SYSTEM SETTINGS & AUDIT LOGS ---------------- */
 
-const CUSTOMER_AUTO_ON_POLICY_VERSION = 'auto_on_v1';
+const CUSTOMER_AUTO_ON_POLICY_VERSION = 'manual_approval_v2';
 
 const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   id: 'general',
-  messageModeration: false,
-  customerMessagesToSubAdminAutoOn: true,
+  messageModeration: true,
+  customerMessagesToSubAdminAutoOn: false,
   customerAutoOnPolicyVersion: CUSTOMER_AUTO_ON_POLICY_VERSION,
   subAdminCanEditOwnMessages: false,
   companyName: 'International Express Cargo',
@@ -2668,11 +2662,11 @@ function normalizeSystemSettings(raw?: Partial<SystemSettings> | null): SystemSe
   let messageModeration: boolean;
   let customerMessagesToSubAdminAutoOn: boolean;
 
-  // One-time migration: ensure customer messages to Sub Admin default to AUTO ON
-  // until Super Admin explicitly turns it OFF manually.
+  // One-time migration: all customer messages permanently require Super Admin approval by default
+  // until Super Admin explicitly turns Immediate Sub-Admin Delivery ON.
   if (raw?.customerAutoOnPolicyVersion !== CUSTOMER_AUTO_ON_POLICY_VERSION) {
-    customerMessagesToSubAdminAutoOn = true;
-    messageModeration = false;
+    customerMessagesToSubAdminAutoOn = false;
+    messageModeration = true;
   } else if (typeof raw?.customerMessagesToSubAdminAutoOn === 'boolean') {
     customerMessagesToSubAdminAutoOn = raw.customerMessagesToSubAdminAutoOn;
     messageModeration = !raw.customerMessagesToSubAdminAutoOn;
@@ -2680,8 +2674,8 @@ function normalizeSystemSettings(raw?: Partial<SystemSettings> | null): SystemSe
     messageModeration = raw.messageModeration;
     customerMessagesToSubAdminAutoOn = !raw.messageModeration;
   } else {
-    messageModeration = false;
-    customerMessagesToSubAdminAutoOn = true;
+    messageModeration = true;
+    customerMessagesToSubAdminAutoOn = false;
   }
 
   return {
@@ -2704,8 +2698,8 @@ export async function getSystemSettings(): Promise<SystemSettings> {
         setDoc(
           doc(db, 'system_settings', 'general'),
           {
-            customerMessagesToSubAdminAutoOn: true,
-            messageModeration: false,
+            customerMessagesToSubAdminAutoOn: false,
+            messageModeration: true,
             customerAutoOnPolicyVersion: CUSTOMER_AUTO_ON_POLICY_VERSION
           },
           { merge: true }
@@ -2732,8 +2726,8 @@ export function subscribeToSystemSettings(callback: (settings: SystemSettings) =
           setDoc(
             doc(db, 'system_settings', 'general'),
             {
-              customerMessagesToSubAdminAutoOn: true,
-              messageModeration: false,
+              customerMessagesToSubAdminAutoOn: false,
+              messageModeration: true,
               customerAutoOnPolicyVersion: CUSTOMER_AUTO_ON_POLICY_VERSION
             },
             { merge: true }

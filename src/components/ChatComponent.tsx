@@ -68,7 +68,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
-  const [customerMessagesAutoOn, setCustomerMessagesAutoOn] = useState(true);
+  const [customerMessagesAutoOn, setCustomerMessagesAutoOn] = useState(false);
   const [customerPresenceProfile, setCustomerPresenceProfile] = useState<UserProfile | null>(null);
   const [superAdminDirectToCustomer, setSuperAdminDirectToCustomer] = useState(true);
   const [attachmentPreview, setAttachmentPreview] = useState<{
@@ -100,7 +100,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
-  const customerMessagesAutoOnRef = useRef<boolean>(true);
+  const customerMessagesAutoOnRef = useRef<boolean>(false);
 
   const [resolvedConvIds, setResolvedConvIds] = useState<string[]>(() =>
     Array.from(new Set([conversation.id, ...(linkedConversationIds || [])].filter(Boolean)))
@@ -155,10 +155,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
     // Subscribe in real-time to system settings so moderation syncs instantly
     const unsubSettings = subscribeToSystemSettings((settings) => {
       if (settings) {
-        const autoOn =
-          settings.customerMessagesToSubAdminAutoOn !== undefined
-            ? settings.customerMessagesToSubAdminAutoOn
-            : !settings.messageModeration;
+        const autoOn = settings.customerMessagesToSubAdminAutoOn === true;
         customerMessagesAutoOnRef.current = autoOn;
         setCustomerMessagesAutoOn(autoOn);
       }
@@ -232,7 +229,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
         'sub_admin_message_auto_toggle',
         currentUserProfile.fullName,
         currentUserProfile.role,
-        `Super Admin turned Customer Messages to Sub-Admin: ${nextVal ? 'AUTO ON' : 'AUTO OFF'}`
+        `Super Admin permanently turned Immediate Sub-Admin Delivery for Customer Messages: ${nextVal ? 'ON (Immediate)' : 'OFF (Super Admin Approval Required)'}`
       );
       setCustomerMessagesAutoOn(nextVal);
       customerMessagesAutoOnRef.current = nextVal;
@@ -276,14 +273,13 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
     const isCustomer = currentUserProfile.role === 'customer';
     const isSuperAdmin = currentUserProfile.role === 'super_admin';
     const isSubAdminSender = currentUserProfile.role === 'sub_admin';
-    const hasMediaOrReceipt = Boolean(attachmentPreview?.url);
 
     // If Super Admin is sending: direct message to customer means Sub Admin will NOT see it
-    // If Customer sends a photo, video, document, or receipt: ALWAYS hold for Super Admin access approval first!
-    // If Sub Admin sends ANY message to Customer: ALWAYS require Super Admin approval before Customer can receive it!
+    // If Customer sends ANY message: permanently held for Super Admin approval unless Super Admin turned Immediate Delivery ON
+    // If Sub Admin sends ANY message to Customer: ALWAYS require Super Admin approval before Customer can receive it
     const isDirectToCustomer = isSuperAdmin && superAdminDirectToCustomer;
     const sharedWithSubAdmin = isCustomer
-      ? (hasMediaOrReceipt ? false : customerMessagesAutoOnRef.current)
+      ? customerMessagesAutoOnRef.current === true
       : !isDirectToCustomer;
     const hiddenFromSubAdmin = isCustomer ? !sharedWithSubAdmin : isDirectToCustomer;
     const moderationStatus: 'approved' | 'pending_moderation' =
@@ -750,8 +746,8 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
               }`}
               title={
                 customerMessagesAutoOn
-                  ? 'Customer text to Sub-Admin: AUTO ON (photos & receipts always wait for Super Admin). Click to turn OFF.'
-                  : 'Customer messages, photos & receipts wait for Super Admin access. Click to turn AUTO ON.'
+                  ? 'Immediate Sub-Admin Delivery is PERMANENTLY ON — Sub-Admin receives all customer messages immediately. Click to switch back to Super Admin approval.'
+                  : 'All customer messages permanently require Super Admin approval before Sub-Admin receives them. Click to permanently turn Immediate Sub-Admin Delivery ON.'
               }
             >
               {customerMessagesAutoOn ? (
@@ -760,9 +756,9 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                 <EyeOff className="w-3.5 h-3.5 shrink-0" />
               )}
               <span className="hidden sm:inline">
-                Sub-Admin Auto: {customerMessagesAutoOn ? 'ON' : 'OFF'}
+                Sub-Admin Instant: {customerMessagesAutoOn ? 'ON' : 'OFF'}
               </span>
-              <span className="sm:hidden">Auto: {customerMessagesAutoOn ? 'ON' : 'OFF'}</span>
+              <span className="sm:hidden">Instant: {customerMessagesAutoOn ? 'ON' : 'OFF'}</span>
             </button>
           )}
           {(onReturn || onClose) && (
