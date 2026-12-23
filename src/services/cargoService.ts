@@ -1643,11 +1643,14 @@ export function isMessageOlderThanOneWeek(
   return Date.now() - createdMs > ONE_WEEK_MS;
 }
 
+export const MAX_VISIBLE_MESSAGES_PER_SIDE = 6;
+
 export function isMessageVisibleToSubAdmin(
   m: Pick<
     ChatMessage,
     | 'senderRole'
     | 'isDeleted'
+    | 'deletedBySubAdmin'
     | 'hiddenFromSubAdmin'
     | 'isDirectToCustomer'
     | 'sharedWithSubAdmin'
@@ -1655,13 +1658,10 @@ export function isMessageVisibleToSubAdmin(
     | 'allowAfterOneWeekForSubAdmin'
   > & { createdAt?: string }
 ): boolean {
-  if (m.isDeleted) return false;
+  if (m.isDeleted || m.deletedBySubAdmin === true) return false;
   if (m.senderRole === 'super_admin') {
     if (m.hiddenFromSubAdmin === true) return false;
     return m.sharedWithSubAdmin === true;
-  }
-  if (isMessageOlderThanOneWeek(m) && m.allowAfterOneWeekForSubAdmin !== true) {
-    return false;
   }
   if (m.hiddenFromSubAdmin === true || m.isDirectToCustomer === true || m.sharedWithSubAdmin === false) {
     return false;
@@ -1670,7 +1670,6 @@ export function isMessageVisibleToSubAdmin(
     return true;
   }
   return (
-    m.sharedWithSubAdmin === true &&
     m.moderationStatus !== 'rejected' &&
     m.moderationStatus !== 'pending_moderation'
   );
@@ -1680,24 +1679,54 @@ export function isMessageVisibleToSubAdmin(
  * Strict customer visibility gate:
  * Every message sent (or edited) by a Sub-Admin MUST have moderationStatus === 'approved'
  * (explicitly approved by Super Admin) before the Customer can receive or see it.
- * Sub-Admin & Customer messages older than 7 days are silently hidden unless Super Admin grants access back.
  */
 export function isMessageVisibleToCustomer(
   m: Pick<
     ChatMessage,
-    'senderRole' | 'isDeleted' | 'moderationStatus' | 'hiddenFromCustomer' | 'allowAfterOneWeekForCustomer'
+    'senderRole' | 'isDeleted' | 'deletedBySubAdmin' | 'moderationStatus' | 'hiddenFromCustomer' | 'allowAfterOneWeekForCustomer'
   > & { createdAt?: string }
 ): boolean {
-  if (m.isDeleted) return false;
+  if (m.isDeleted || m.deletedBySubAdmin === true) return false;
   if (m.hiddenFromCustomer === true) return false;
   if (m.moderationStatus === 'rejected') return false;
-  if (isMessageOlderThanOneWeek(m) && m.allowAfterOneWeekForCustomer !== true) {
-    return false;
-  }
   if (m.senderRole === 'sub_admin') {
     return m.moderationStatus === 'approved';
   }
   return true;
+}
+
+/**
+ * Enforces the 6-messages-per-side window for Customer and Sub-Admin:
+ * - Customer sees up to the latest 6 Customer-side messages + latest 6 Support/Admin-side messages (including older messages when needed to fill up to 6 per side).
+ * - Sub-Admin sees up to the latest 6 Customer-side messages + latest 6 Support/Admin-side messages (including older messages when needed to fill up to 6 per side).
+ * - Super Admin sees ALL messages from beginning to end (no limit).
+ * Any older message beyond the 6-per-side window explicitly restored by Super Admin for that role is also included.
+ */
+export function limitMessagesPerSideForRole(
+  sortedAscMsgs: ChatMessage[],
+  userRole: string
+): ChatMessage[] {
+  if (userRole === 'super_admin') return sortedAscMsgs;
+  if (userRole !== 'customer' && userRole !== 'sub_admin') return sortedAscMsgs;
+
+  const customerLine = sortedAscMsgs.filter((m) => m.senderRole === 'customer');
+  const adminLine = sortedAscMsgs.filter((m) => m.senderRole !== 'customer');
+
+  const keptIds = new Set<string>();
+  customerLine.slice(-MAX_VISIBLE_MESSAGES_PER_SIDE).forEach((m) => keptIds.add(m.id));
+  adminLine.slice(-MAX_VISIBLE_MESSAGES_PER_SIDE).forEach((m) => keptIds.add(m.id));
+
+  // Preserve any older message beyond the 6-per-side window explicitly restored back by Super Admin for this role
+  sortedAscMsgs.forEach((m) => {
+    if (userRole === 'customer' && m.allowAfterOneWeekForCustomer === true) {
+      keptIds.add(m.id);
+    }
+    if (userRole === 'sub_admin' && m.allowAfterOneWeekForSubAdmin === true) {
+      keptIds.add(m.id);
+    }
+  });
+
+  return sortedAscMsgs.filter((m) => keptIds.has(m.id));
 }
 
 export async function sendMessage(msg: Omit<ChatMessage, 'id' | 'createdAt'>): Promise<string> {
@@ -1814,7 +1843,7 @@ export async function markConversationRead(conversationId: string, role: UserRol
 }
 
 function filterMessagesForRole(msgs: ChatMessage[], userRole: string): ChatMessage[] {
-  // Filter out deleted messages
+  // Filter out permanently deleted messages
   let filtered = msgs.filter(m => !m.isDeleted);
 
   // If user is sub_admin, strictly apply Sub Admin visibility filter
@@ -1834,7 +1863,8 @@ function filterMessagesForRole(msgs: ChatMessage[], userRole: string): ChatMessa
     return tA - tB;
   });
 
-  return filtered;
+  // Apply 6-messages-per-side window for Customer & Sub-Admin (Super Admin sees ALL from beginning to end)
+  return limitMessagesPerSideForRole(filtered, userRole);
 }
 
 export function subscribeToMessages(
@@ -1918,7 +1948,7 @@ export async function getPendingModerationMessages(): Promise<ChatMessage[]> {
     const snap = await getDocs(q);
     const msgs = snap.docs
       .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
-      .filter(m => !m.isDeleted);
+      .filter(m => !m.isDeleted && m.deletedBySubAdmin !== true);
     return msgs.sort((a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -1932,7 +1962,7 @@ export function subscribeToPendingModerationMessages(callback: (messages: ChatMe
     (snapshot) => {
       const msgs = snapshot.docs
         .map(d => ({ ...d.data(), id: d.id } as ChatMessage))
-        .filter(m => !m.isDeleted)
+        .filter(m => !m.isDeleted && m.deletedBySubAdmin !== true)
         .sort((a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0));
       callback(msgs);
     },
@@ -2174,8 +2204,13 @@ export async function silentEditSubAdminMessage(
       throw new Error('Message no longer exists.');
     }
     const current = snap.data() as ChatMessage;
-    if (current.senderRole !== 'sub_admin') {
-      throw new Error('Only Sub-Admin written messages can be updated with this action.');
+    const isEditableAdminMessage =
+      current.senderRole === 'sub_admin' ||
+      (current.senderRole === 'super_admin' &&
+        current.sharedWithSubAdmin === true &&
+        current.hiddenFromSubAdmin !== true);
+    if (!isEditableAdminMessage) {
+      throw new Error('Only staff written messages can be updated with this action.');
     }
 
     const now = new Date().toISOString();
@@ -2568,6 +2603,44 @@ export async function toggleHideMessageForCustomer(
 
     if (existing.conversationId) {
       await refreshConversationPreviewsForRoles(existing.conversationId);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Sub-Admin delete action (works for any recent or older admin-side message):
+ * Immediately removes the message from BOTH Sub-Admin and Customer views and conversation previews,
+ * while preserving the complete conversation record for Super Admin from beginning to end.
+ */
+export async function subAdminDeleteMessage(
+  messageId: string,
+  deletedByName: string
+): Promise<void> {
+  const path = `messages/${messageId}`;
+  try {
+    const msgRef = doc(db, 'messages', messageId);
+    const snap = await getDoc(msgRef);
+    if (!snap.exists()) return;
+    const current = snap.data() as ChatMessage;
+    if (current.senderRole === 'customer') {
+      throw new Error('Sub-Admin cannot delete customer messages.');
+    }
+
+    const now = new Date().toISOString();
+    await setDoc(
+      msgRef,
+      {
+        deletedBySubAdmin: true,
+        deletedBySubAdminAt: now,
+        deletedBySubAdminName: deletedByName || 'Sub-Admin'
+      },
+      { merge: true }
+    );
+
+    if (current.conversationId) {
+      await refreshConversationPreviewsForRoles(current.conversationId);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);

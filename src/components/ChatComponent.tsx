@@ -36,6 +36,7 @@ import {
   silentEditSubAdminMessage,
   toggleMessageOriginalForCustomer,
   deleteMessage,
+  subAdminDeleteMessage,
   toggleMessageSubAdminAccess,
   moderateMessage,
   subscribeToSystemSettings,
@@ -45,6 +46,7 @@ import {
   getCustomerPresenceStatus,
   markConversationRead,
   isMessageOlderThanOneWeek,
+  limitMessagesPerSideForRole,
   updateMessageOneWeekAccess,
   updateConversationOneWeekAccess,
   toggleHideMessageForCustomer
@@ -558,7 +560,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
   };
 
   const handleDelete = (msg: ChatMessage) => {
-    if (isSubAdmin && msg.senderRole !== 'sub_admin') return;
+    if (isSubAdmin && msg.senderRole === 'customer') return;
     setChatError(null);
     setDeletingMessage(msg);
   };
@@ -566,7 +568,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
   const handleConfirmDelete = async () => {
     if (!deletingMessage || isDeletingMessage) return;
     const msg = deletingMessage;
-    if (isSubAdmin && msg.senderRole !== 'sub_admin') {
+    if (isSubAdmin && msg.senderRole === 'customer') {
       setDeletingMessage(null);
       return;
     }
@@ -577,7 +579,11 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
     setIsDeletingMessage(true);
     setChatError(null);
     try {
-      await deleteMessage(msg.id, currentUserProfile.fullName);
+      if (isSubAdmin) {
+        await subAdminDeleteMessage(msg.id, currentUserProfile.fullName);
+      } else {
+        await deleteMessage(msg.id, currentUserProfile.fullName);
+      }
       setMessages(prev => prev.filter(m => m.id !== msg.id));
       await addAuditLog(
         isSuperAdmin ? 'message_deleted' : 'sub_admin_message_deleted',
@@ -609,18 +615,16 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Live visible messages (keeps long-open customer/sub-admin tabs in sync with visibility rules)
+  // Live visible messages (enforces 6-per-side window for Customer & Sub-Admin, including older messages up to 6 per side)
   const displayedMessages = React.useMemo(() => {
-    void expiryTick;
     if (isSuperAdmin) return messages;
-    return messages.filter((m) => {
+    const roleEligible = messages.filter((m) => {
+      if (m.deletedBySubAdmin === true) return false;
       if (isCustomer && m.hiddenFromCustomer === true) return false;
-      if (!isMessageOlderThanOneWeek(m)) return true;
-      if (isCustomer) return m.allowAfterOneWeekForCustomer === true;
-      if (isSubAdmin) return m.allowAfterOneWeekForSubAdmin === true;
       return true;
     });
-  }, [messages, isSuperAdmin, isCustomer, isSubAdmin, expiryTick]);
+    return limitMessagesPerSideForRole(roleEligible, currentUserProfile.role);
+  }, [messages, isSuperAdmin, isCustomer, currentUserProfile.role]);
 
   // Super-Admin-ONLY summary of >7-day Sub-Admin & Customer messages in this chat
   const overOneWeekSummary = React.useMemo(() => {
@@ -1125,6 +1129,24 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                     </div>
                   )}
 
+                  {/* Super-Admin-Only Indicator when Sub-Admin deleted a message (Super Admin still sees all messages from beginning to end) */}
+                  {isSuperAdmin && msg.deletedBySubAdmin === true && (
+                    <div
+                      className={`mb-2 px-2.5 py-1.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-[10px] font-extrabold ${
+                        isMe
+                          ? 'bg-red-500/25 border-red-300/60 text-red-100'
+                          : 'bg-red-100 border-red-300 text-red-900'
+                      }`}
+                    >
+                      <div className="flex items-center space-x-1.5">
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          Deleted by {msg.deletedBySubAdminName || 'Sub-Admin'} (Hidden from Customer &amp; Sub-Admin • Visible to Super Admin)
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Message Text */}
                   <div className={`text-sm leading-relaxed whitespace-pre-wrap ${msg.isDeleted ? 'italic opacity-70' : ''}`}>
                     {displayText}
@@ -1479,7 +1501,7 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                       isMe ? 'text-blue-100' : 'text-gray-400'
                     }`}
                   >
-                    {isSubAdmin && isSubAdminMsg && revealedSubAdminActionsMsgId === msg.id && (
+                    {isSubAdmin && isAdminSideMsg && revealedSubAdminActionsMsgId === msg.id && (
                       <div className="inline-flex items-center space-x-1 mr-1">
                         <button
                           type="button"
@@ -1509,30 +1531,36 @@ export const ChatComponent: React.FC<ChatComponentProps> = ({
                       </div>
                     )}
 
-                    <span>
-                      {new Date(msg.createdAt).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit'
-                      })}
-                    </span>
-
-                    {isMe && (
-                      isSubAdmin && isSubAdminMsg ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setRevealedSubAdminActionsMsgId((prev) =>
-                              prev === msg.id ? null : msg.id
-                            )
-                          }
-                          className="p-0.5 -m-0.5 rounded hover:text-white transition-colors cursor-pointer inline-flex items-center"
-                          aria-label="Toggle message actions"
-                        >
-                          <CheckCheck className="w-3.5 h-3.5" />
-                        </button>
-                      ) : (
+                    {isSubAdmin && isAdminSideMsg ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRevealedSubAdminActionsMsgId((prev) =>
+                            prev === msg.id ? null : msg.id
+                          )
+                        }
+                        className="inline-flex items-center space-x-1 px-1 py-0.5 -m-0.5 rounded hover:bg-white/15 hover:text-white transition-colors cursor-pointer"
+                        title="Tap to edit or delete message"
+                        aria-label="Toggle message actions"
+                      >
+                        <span>
+                          {new Date(msg.createdAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit'
+                          })}
+                        </span>
                         <CheckCheck className="w-3.5 h-3.5" />
-                      )
+                      </button>
+                    ) : (
+                      <>
+                        <span>
+                          {new Date(msg.createdAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit'
+                          })}
+                        </span>
+                        {isMe && <CheckCheck className="w-3.5 h-3.5" />}
+                      </>
                     )}
                   </div>
                 </div>
